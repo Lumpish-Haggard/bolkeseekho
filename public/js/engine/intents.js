@@ -52,6 +52,11 @@ export function detectChapter(tokens, chapters) {
 
 function detectNumber(tokens) {
   for (const { n, compiled } of NUMBERS) if (hasAny(tokens, compiled)) return n;
+  const digit = tokens.find((t) => /^\d+$/.test(t));
+  if (digit) {
+    const val = Number(digit);
+    if (val >= 1 && val <= 99) return val;
+  }
   return null;
 }
 

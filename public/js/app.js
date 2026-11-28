@@ -3,7 +3,9 @@ import { CHAPTERS, findChapter, allGlossary, totalSections } from './engine/cont
 import { parseIntent, parseListenCommand } from './engine/intents.js';
 import { analyze, grade, readbackParts, PASS_SCORE } from './engine/grader.js';
 import { t, chipsFor, LANG_META, LANG_ORDER } from './engine/i18n.js';
-import { buildCustomChapter, splitSentences } from './engine/custom.js';
+import { formatBulletsForNarration } from './engine/note-localization.js';
+import { buildCustomChapter, parseBookChapters, splitSentences, DEMO_BOOK } from './engine/custom.js';
+import { extractPdfTextFromBytes } from './engine/pdf-extract.js';
 import { escapeRegExp, wordCount } from './engine/text.js';
 import { Speaker, MicInput, DictationInput } from './voice.js';
 import * as store from './store.js';
@@ -20,6 +22,7 @@ const localDay = (d = new Date()) => `${d.getFullYear()}-${pad(d.getMonth() + 1)
 const fmtDate = (iso) => new Date(iso).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
 const HTML_LANG = { hinglish: 'hi-Latn', hi: 'hi', ta: 'ta', bn: 'bn', en: 'en' };
 const RATES = [0.7, 0.85, 1, 1.15, 1.3];
+const TEXT_SCALES = { compact: 0.9, standard: 1, large: 1.12, xlarge: 1.25 };
 const NAV_FROM_AI = { next: 'next', back: 'back', repeat: 'repeat', test: 'test', notes: 'notes', read: 'read', explain: 'explain', help: 'help' };
 const coarsePointer = window.matchMedia?.('(pointer: coarse)').matches;
 
@@ -27,17 +30,22 @@ const coarsePointer = window.matchMedia?.('(pointer: coarse)').matches;
 const saved = store.load();
 const state = {
   lang: LANG_META[saved.lang] ? saved.lang : null,
+  uiLang: LANG_META[saved.uiLang] ? saved.uiLang : (LANG_META[saved.lang] ? saved.lang : null),
+  pendingLang: null,
+  pendingDeleteId: null,
   screen: 'onboarding',
   chapterId: saved.chapterId || null,
   sectionIdx: Number.isInteger(saved.sectionIdx) ? saved.sectionIdx : 0,
   explainText: null,
+  explainVariant: 0,
   highlight: null,
   feynman: null,
   notes: Array.isArray(saved.notes) ? saved.notes : [],
   mastery: saved.mastery && typeof saved.mastery === 'object' ? saved.mastery : {},
   streak: saved.streak || { count: 0, last: null },
-  settings: { rate: 1, sendDelay: 2, confirmTerms: true, voiceOn: true, ...(saved.settings || {}) },
+  settings: { rate: 1, sendDelay: 2, confirmTerms: true, voiceOn: true, textScale: 'standard', subtitleScale: 'standard', subsHidden: false, ...(saved.settings || {}) },
   custom: Array.isArray(saved.custom) ? saved.custom : [],
+  hiddenChapters: Array.isArray(saved.hiddenChapters) ? saved.hiddenChapters : [],
   totals: { voice: 0, typed: 0, chips: 0, understood: 0, missed: 0, sessions: 0, handsFreeSessions: 0, ...(saved.totals || {}) },
   session: { voice: 0, typed: 0, chips: 0, understood: 0, missed: 0, taps: 0 },
   ai: { enabled: false },
@@ -50,16 +58,25 @@ const state = {
   interim: '',
   listening: false,
   speaking: false,
+  paused: false,
   handsFree: false,
+  commandSilence: false,
+  coachPlayingText: '',
+  notePlayingId: '',
+  notesSectionId: null,
   noSpeech: 0,
+  uploadedFileName: '',
+  draftChapterTitle: '',
+  draftSections: [{ title: '', text: '', subSections: [], images: [], videos: [] }],
   warnedVoices: new Set(),
 };
 if (state.lang) state.screen = 'library';
 if (state.chapterId && !findChapter(state.chapterId, state.custom)) state.chapterId = null;
 
 const L = () => state.lang || 'en';
-const chapters = () => [...CHAPTERS, ...state.custom];
-const currentChapter = () => (state.chapterId ? findChapter(state.chapterId, state.custom) : null);
+const UI = () => state.uiLang || state.lang || 'en';
+const chapters = () => [...CHAPTERS.filter((c) => !state.hiddenChapters.includes(c.id)), ...state.custom];
+const currentChapter = () => (state.chapterId ? chapters().find((c) => c.id === state.chapterId) || null : null);
 const currentSection = () => currentChapter()?.sections[clamp(state.sectionIdx, 0, currentChapter().sections.length - 1)] || null;
 
 function mode() {
@@ -70,8 +87,9 @@ function mode() {
 
 function persist() {
   store.save({
-    lang: state.lang, chapterId: state.chapterId, sectionIdx: state.sectionIdx, notes: state.notes, mastery: state.mastery,
-    streak: state.streak, settings: state.settings, custom: state.custom, totals: state.totals,
+    lang: state.lang, uiLang: state.uiLang, chapterId: state.chapterId, sectionIdx: state.sectionIdx,
+    notes: state.notes, mastery: state.mastery, streak: state.streak, settings: state.settings,
+    custom: state.custom, hiddenChapters: state.hiddenChapters, totals: state.totals,
   });
 }
 
@@ -88,19 +106,47 @@ function findTerm(term) {
 function progress() {
   const sections = chapters().flatMap((c) => c.sections);
   const mastered = sections.filter((s) => (state.mastery[s.id]?.best ?? 0) >= PASS_SCORE).length;
-  return { mastered, total: totalSections(state.custom) };
+  return { mastered, total: sections.length };
 }
 
 // ---------- elements & services ----------
 const els = {
   screen: $('#screen'), replyText: $('#replyText'), you: $('#you'), chips: $('#chips'),
-  input: $('#voiceInput'), mic: $('#micBtn'), sendFill: $('#sendFill'), interim: $('#interim'), langPill: $('#langPill'),
-  aiPill: $('#aiPill'), streakPill: $('#streakPill'), progressFill: $('#progressFill'), progressLabel: $('#progressLabel'),
-  settings: $('#settings'), settingsBody: $('#settingsBody'), toast: $('#toast'),
+  input: $('#voiceInput'), mic: $('#micBtn'), headerMic: $('#headerMicBtn'), sendFill: $('#sendFill'), interim: $('#interim'),
+  langBtn: $('#langBtn'), langMenu: $('#langMenu'),
+  aiPill: $('#aiPill'), streakPill: $('#streakPill'), settingsBtn: $('#settingsBtn'),
+  pauseSpeakBtn: $('#pauseSpeakBtn'), muteSpeakBtn: $('#muteSpeakBtn'), toggleSubsBtn: $('#toggleSubsBtn'),
+  progressFill: $('#progressFill'), progressLabel: $('#progressLabel'), globalMilestone: $('#globalMilestone'),
+  settings: $('#settings'), settingsTitle: $('#settingsTitle'), settingsBody: $('#settingsBody'),
+  confirmDialog: $('#confirmDialog'), confirmTitle: $('#confirmTitle'), confirmBody: $('#confirmBody'),
+  confirmCancelBtn: $('#confirmCancelBtn'), confirmDeleteBtn: $('#confirmDeleteBtn'),
+  resetBtn: $('#resetBtn'), doneBtn: $('#doneBtn'), toast: $('#toast'),
 };
 
 const speaker = new Speaker({
-  onState: (on) => { state.speaking = on; document.body.classList.toggle('is-speaking', on); },
+  onState: (on, paused = false) => {
+    state.speaking = on;
+    state.paused = paused;
+    if (!on) {
+      state.coachPlayingText = '';
+      state.notePlayingId = '';
+    }
+    document.body.classList.toggle('is-speaking', on && !paused);
+    document.body.classList.toggle('is-paused', Boolean(paused));
+    renderAudioControls();
+    if (state.screen === 'feynman') {
+      document.querySelectorAll('.coach-play-btn').forEach((btn) => {
+        const active = on && !paused && btn.dataset.narrate === state.coachPlayingText;
+        btn.innerHTML = active ? ICON_PAUSE : ICON_PLAY;
+      });
+    }
+    if (state.screen === 'notes') {
+      document.querySelectorAll('.note-play-btn').forEach((btn) => {
+        const active = on && !paused && btn.dataset.id === state.notePlayingId;
+        btn.innerHTML = active ? ICON_PAUSE : ICON_PLAY;
+      });
+    }
+  },
 });
 
 const mic = new MicInput({
@@ -132,11 +178,14 @@ const dictation = new DictationInput(els.input, {
 async function say(text, opts = {}) {
   const lang = opts.lang || L();
   const voiceLang = opts.voiceLang || lang;
-  state.reply = { text, lang, kind: opts.kind || 'reply' };
+  state.reply = { text: opts.displayText ?? text, lang: opts.displayText ? UI() : lang, kind: opts.kind || 'reply' };
   document.body.classList.remove('is-busy');
   if (opts.kind !== 'status') state.lastSpoken = { text, opts: { ...opts, lang, voiceLang } };
   renderReply();
-  if (state.settings.voiceOn === false || opts.silent) { maybeListen(); return { spoken: false, reason: 'muted' }; }
+  if (state.settings.voiceOn === false || (opts.silent && !opts.forceSpeak) || (state.commandSilence && !opts.forceSpeak)) {
+    maybeListen();
+    return { spoken: false, reason: 'muted' };
+  }
   mic.abort(); // also stops a session that is still opening, so the mic never hears the reply
   const res = await speaker.speak(opts.sentences || text, voiceLang, { rate: state.settings.rate, onChunk: opts.onChunk });
   opts.onDone?.(res);
@@ -160,6 +209,63 @@ function warnNoVoice(lang) {
 function stopTalking() {
   speaker.stop();
   highlightSentence(-1);
+  renderAudioControls();
+}
+
+function togglePauseSpeak() {
+  if (!state.speaking) return;
+  speaker.togglePause();
+  renderAudioControls();
+}
+
+function toggleMuteSpeak() {
+  state.settings.voiceOn = !state.settings.voiceOn;
+  if (!state.settings.voiceOn) speaker.stop();
+  persist();
+  renderAudioControls();
+}
+
+const ICON_PAUSE = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="5" width="4" height="14" rx="1" fill="currentColor"/><rect x="14" y="5" width="4" height="14" rx="1" fill="currentColor"/></svg>';
+const ICON_PLAY = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5v14l12-7z" fill="currentColor"/></svg>';
+const ICON_VOLUME = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4z" fill="currentColor"/><path d="M16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>';
+const ICON_MUTED = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4z" fill="currentColor"/><path d="M16 9l5 6M21 9l-5 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>';
+const ICON_SUBS_ON = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M7 13h4M13 13h4M7 16h6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>';
+const ICON_SUBS_OFF = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M4 4l16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>';
+
+function toggleSubs() {
+  state.settings.subsHidden = !state.settings.subsHidden;
+  persist();
+  renderAudioControls();
+}
+
+function renderAudioControls() {
+  const uiLang = UI();
+  const muted = state.settings.voiceOn === false;
+  const subsHidden = Boolean(state.settings.subsHidden);
+  document.body.classList.toggle('subs-hidden', subsHidden);
+  if (els.toggleSubsBtn) {
+    const label = subsHidden ? t('uiShowSubs', uiLang) : t('uiHideSubs', uiLang);
+    els.toggleSubsBtn.innerHTML = subsHidden ? ICON_SUBS_OFF : ICON_SUBS_ON;
+    els.toggleSubsBtn.setAttribute('aria-label', label);
+    els.toggleSubsBtn.title = label;
+    els.toggleSubsBtn.setAttribute('aria-pressed', String(subsHidden));
+  }
+  if (els.pauseSpeakBtn) {
+    const label = state.paused ? t('uiResume', uiLang) : t('uiPause', uiLang);
+    els.pauseSpeakBtn.hidden = !state.speaking;
+    els.pauseSpeakBtn.innerHTML = state.paused ? ICON_PLAY : ICON_PAUSE;
+    els.pauseSpeakBtn.setAttribute('aria-label', label);
+    els.pauseSpeakBtn.title = label;
+    els.pauseSpeakBtn.setAttribute('aria-pressed', String(state.paused));
+  }
+  if (els.muteSpeakBtn) {
+    const label = muted ? t('uiMuted', uiLang) : t('uiMute', uiLang);
+    els.muteSpeakBtn.innerHTML = muted ? ICON_MUTED : ICON_VOLUME;
+    els.muteSpeakBtn.setAttribute('aria-label', label);
+    els.muteSpeakBtn.title = label;
+    els.muteSpeakBtn.setAttribute('aria-pressed', String(muted));
+    els.muteSpeakBtn.classList.toggle('muted-on', muted);
+  }
 }
 
 function bumpRate(dir) {
@@ -264,10 +370,16 @@ async function handleInput(text, meta = {}) {
   }
   // Low-confidence recognition from the browser mic: confirm before acting on it.
   if (meta.source === 'mic' && meta.confidence > 0 && meta.confidence < 0.45 && !['listen', 'onboarding', 'confirm', 'fix'].includes(m)) {
-    state.pending = { kind: 'asr', text: clean, meta };
-    return say(t('confirmAsr', L(), { heard: clean }));
+    toast(t('uiMicNotUnderstood', UI(), { heard: clean }));
+    return undefined;
   }
-  return route(clean, meta);
+  const listenerOnly = meta.source === 'mic' && m !== 'listen' && m !== 'onboarding';
+  state.commandSilence = listenerOnly;
+  try {
+    return await route(clean, meta);
+  } finally {
+    state.commandSilence = false;
+  }
 }
 
 async function route(text, meta = {}) {
@@ -346,13 +458,22 @@ function unknown(text) {
   if (state.ai.enabled && currentSection() && state.screen !== 'library') return question(text);
   countMiss();
   state.missStreak += 1;
+  if (state.commandSilence) {
+    toast(t('uiMicNotUnderstood', UI(), { heard: text }));
+    return undefined;
+  }
   return say(t(state.missStreak >= 2 ? 'notUnderstoodAgain' : 'notUnderstood', L()));
 }
 
 // ---------- navigation ----------
-function setLanguage(lang) {
+function setLanguage(lang, { syncUi = false } = {}) {
   const first = !state.lang || state.screen === 'onboarding';
   state.lang = lang;
+  if (first || syncUi || !state.uiLang) state.uiLang = lang;
+  state.pendingLang = null;
+  if (state.explainText && currentSection()?.explain?.[lang]) {
+    state.explainText = { text: currentSection().explain[lang], lang, by: 'built-in' };
+  }
   persist();
   if (first) {
     state.screen = 'library';
@@ -365,11 +486,17 @@ function setLanguage(lang) {
   return say(t('languageSwitched', lang, { lang: LANG_META[lang].native }));
 }
 
+function setUiLanguage(lang) {
+  state.uiLang = lang;
+  persist();
+  render();
+}
+
 function goLibrary() {
+  speaker.stop();
   state.screen = 'library';
   state.feynman = null;
   render();
-  return say(t('library', L()));
 }
 
 function openChapter(id) {
@@ -413,8 +540,10 @@ function backToStudy(announce = false, quiet = false) {
 }
 
 function goNotes() {
+  speaker.stop();
   state.screen = 'notes';
   state.feynman = null;
+  state.notesSectionId = null;
   render();
   return say(state.notes.length ? t('notes', L(), { count: state.notes.length }) : t('noNotes', L()));
 }
@@ -422,11 +551,15 @@ function goNotes() {
 function readNotes() {
   if (state.screen !== 'notes') { state.screen = 'notes'; state.feynman = null; render(); }
   if (!state.notes.length) return say(t('noNotes', L()));
-  const text = state.notes.slice(0, 3).map((n) => `${n.sectionTitle}. ${n.bullets.join(' ')}`).join(' ');
-  return say(text, { lang: 'en' });
+  const lang = L();
+  const text = state.notes.slice(0, 3)
+    .map((n) => `${n.sectionTitle}. ${formatBulletsForNarration(n.bullets, lang)}`)
+    .join(' ');
+  return say(text, { lang });
 }
 
 function goPaste() {
+  speaker.stop();
   state.screen = 'paste';
   state.feynman = null;
   render();
@@ -439,27 +572,64 @@ function sayProgress() {
   return say(t('progress', L(), { mastered, total, streak: state.streak.count || 0 }));
 }
 
+function buildOfflineExplainAngle(sec, lang, variant) {
+  const stock = sec.explain?.[lang] || sec.explain?.en || '';
+  const ch = currentChapter();
+  const lower = (sec.text || '').toLowerCase();
+  const glossaryDefs = (ch?.glossary || [])
+    .filter((g) => lower.includes(g.term.toLowerCase()) && g.def?.[lang])
+    .map((g) => `${g.term}: ${g.def[lang]}`);
+  const hints = (sec.concepts || [])
+    .map((c) => c.hint?.[lang])
+    .filter(Boolean);
+  const prefix = {
+    en: 'Key points: ',
+    hinglish: 'Main points: ',
+    hi: 'मुख्य बातें: ',
+    ta: 'முக்கிய கருத்துக்கள்: ',
+    bn: 'মূল কথা: ',
+  }[lang] || '';
+  const angles = [];
+  if (stock) angles.push(stock);
+  if (glossaryDefs.length) angles.push(`${prefix}${glossaryDefs.join(' ')}`);
+  if (hints.length) angles.push(`${prefix}${hints.join(' ')}`);
+  if (!angles.length) return '';
+  return angles[variant % angles.length];
+}
+
 // ---------- studying ----------
 async function explain(intent = {}) {
   const sec = currentSection();
   if (intent.lang && intent.lang !== state.lang) { state.lang = intent.lang; persist(); }
   if (intent.slower) bumpRate(-1);
   const lang = L();
+  const uiLang = UI();
   state.screen = 'study';
   state.feynman = null;
-  const stock = sec.explain?.[lang];
-  const show = (text, by) => { state.explainText = { text, lang, by }; render(); scrollToExplain(); };
+  if (state.explainText || intent.different) {
+    state.explainVariant = (state.explainVariant + 1) % 3;
+  } else {
+    state.explainVariant = 0;
+  }
+  const show = (text, by) => {
+    state.explainText = { text, lang, by };
+    render();
+    scrollToExplain();
+  };
+  const speakExplain = (text) => say(text, { displayText: t('uiExplainShownAbove', uiLang) });
 
-  if (stock && !intent.different) { show(stock, 'built-in'); return say(stock); }
-  if (state.ai.enabled) {
+  if (state.ai.enabled && (intent.different || state.explainVariant > 0 || !sec.explain?.[lang])) {
     render();
     showThinking();
-    const r = await api.ai('explain', { lang, chapterTitle: currentChapter().title, sectionTitle: sec.title, sectionText: sec.text, fresh: Boolean(intent.different) });
-    if (r.ok && r.data?.reply) { show(r.data.reply, 'ai'); return say(r.data.reply); }
-    if (stock) { show(stock, 'built-in'); return say(`${t('aiFailed', lang)} ${stock}`); }
-    return say(t('aiQuestionFailed', lang));
+    const r = await api.ai('explain', { lang, chapterTitle: currentChapter().title, sectionTitle: sec.title, sectionText: sec.text, fresh: Boolean(intent.different || state.explainVariant > 0) });
+    if (r.ok && r.data?.reply) { show(r.data.reply, 'ai'); return speakExplain(r.data.reply); }
   }
-  if (stock) { show(stock, 'built-in'); return say(`${t('needsKeyDifferent', lang)} ${stock}`); }
+
+  const offlineText = buildOfflineExplainAngle(sec, lang, state.explainVariant);
+  if (offlineText) {
+    show(offlineText, 'built-in');
+    return speakExplain(offlineText);
+  }
   render();
   return say(t('needsKeyExplain', lang));
 }
@@ -497,10 +667,14 @@ async function question(text, term = null) {
 
 function readSection() {
   const sec = currentSection();
+  const lang = L();
   state.screen = 'study';
   state.feynman = null;
   render();
-  return say(t('reading', L(), { n: state.sectionIdx + 1 }), {
+  if (lang !== 'en' && sec.explain?.[lang]) {
+    return say(sec.explain[lang], { lang, voiceLang: lang });
+  }
+  return say(t('reading', lang, { n: state.sectionIdx + 1 }), {
     voiceLang: 'en',
     sentences: splitSentences(sec.text),
     onChunk: highlightSentence,
@@ -527,10 +701,12 @@ function startFeynman({ silent = false } = {}) {
     phase: 'listen', sectionId: sec.id, transcript: '', analysis: null, result: null, extra: [],
     attempt: prev?.sectionId === sec.id ? prev.attempt + 1 : (state.mastery[sec.id]?.attempts || 0) + 1,
   };
+  const promptText = t('feynmanPrompt', L(), { title: plain(sec.title) });
+  state.coachPlayingText = silent ? '' : promptText;
   state.screen = 'feynman';
   render();
   window.scrollTo({ top: 0, behavior: 'smooth' });
-  if (!silent) return say(t('feynmanPrompt', L(), { title: plain(sec.title) }));
+  if (!silent) return say(promptText);
   return undefined;
 }
 
@@ -745,11 +921,35 @@ function bumpStreak() {
 
 // ---------- custom text ----------
 function saveCustom() {
-  const title = $('#customTitle')?.value || '';
-  const text = $('#customText')?.value || '';
+  const title = (state.draftChapterTitle || '').trim() || 'My chapter';
   try {
-    const ch = buildCustomChapter(title, text);
+    const hasStructured = state.draftSections.length > 1
+      || state.draftSections.some((s) => s.title.trim() || s.subSections.length || s.images.length || s.videos.length);
+    const now = Date.now();
+    if (!hasStructured) {
+      const rawText = state.draftSections[0]?.text || '';
+      const parsed = parseBookChapters(title, rawText);
+      const created = parsed.map((item, idx) => buildCustomChapter(item.title, item.text, now + idx));
+      state.custom.push(...created);
+      resetDraftChapter();
+      persist();
+      if (created.length === 1) {
+        openChapter(created[0].id);
+        say(t('customSaved', L(), { title: plain(created[0].title), n: created[0].sections.length }));
+      } else {
+        state.screen = 'library';
+        render();
+        toast(t('uiBookDetected', UI(), {
+          chapters: created.length,
+          parts: created.reduce((sum, c) => sum + c.sections.length, 0),
+        }));
+      }
+      return;
+    }
+
+    const ch = buildCustomChapter(title, state.draftSections, now);
     state.custom.push(ch);
+    resetDraftChapter();
     persist();
     openChapter(ch.id);
     say(t('customSaved', L(), { title: plain(ch.title), n: ch.sections.length }));
@@ -758,121 +958,221 @@ function saveCustom() {
   }
 }
 
-function deleteCustom(id) {
-  state.custom = state.custom.filter((c) => c.id !== id);
-  if (state.chapterId === id) state.chapterId = null;
+function resetDraftChapter() {
+  state.uploadedFileName = '';
+  state.draftChapterTitle = '';
+  state.draftSections = [{ title: '', text: '', subSections: [], images: [], videos: [] }];
+}
+
+function askDeleteChapter(id) {
+  const ch = chapters().find((c) => c.id === id);
+  if (!ch) return;
+  const uiLang = UI();
+  state.pendingDeleteId = id;
+  els.confirmTitle.textContent = t('uiDeleteChapterTitle', uiLang);
+  els.confirmBody.textContent = t('uiDeleteChapterBody', uiLang, { title: ch.title });
+  els.confirmCancelBtn.textContent = t('uiCancel', uiLang);
+  els.confirmDeleteBtn.textContent = t('uiDeleteConfirm', uiLang);
+  if (typeof els.confirmDialog.showModal === 'function') els.confirmDialog.showModal();
+  else els.confirmDialog.setAttribute('open', '');
+}
+
+function cancelDeleteChapter() {
+  state.pendingDeleteId = null;
+  els.confirmDialog.close?.();
+}
+
+function confirmDeleteChapter() {
+  const id = state.pendingDeleteId;
+  state.pendingDeleteId = null;
+  els.confirmDialog.close?.();
+  if (!id) return;
+  const isBuiltin = CHAPTERS.some((c) => c.id === id);
+  if (isBuiltin) {
+    if (!state.hiddenChapters.includes(id)) state.hiddenChapters.push(id);
+  } else {
+    state.custom = state.custom.filter((c) => c.id !== id);
+  }
+  if (state.chapterId === id) {
+    state.chapterId = null;
+    state.screen = 'library';
+  }
   persist();
   render();
 }
 
-function exportNotes() {
-  if (!state.notes.length) { toast('No notes yet.'); return; }
-  const body = state.notes.map((n) => [
+const ICON_DOWNLOAD = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0l-4-4m4 4l4-4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>';
+
+function formatNoteText(n) {
+  return [
     `${n.chapterTitle}: ${n.sectionTitle} (${n.score}/10, ${fmtDate(n.createdAt)})`,
-    ...n.bullets.map((b) => `  • ${b}`),
     '',
-    `  In my words (${LANG_META[n.lang]?.label || n.lang}): ${n.original}`,
-  ].join('\n')).join('\n\n----\n\n');
-  const blob = new Blob([`BolkeSeekho revision notes\n\n${body}\n`], { type: 'text/plain;charset=utf-8' });
+    'What you said:',
+    `  ${n.original}`,
+    '',
+    'Notes to revise:',
+    ...n.bullets.map((b) => `  • ${b}`),
+  ].join('\n');
+}
+
+function downloadTextFile(filename, content) {
+  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
-  a.download = 'bolkeseekho-notes.txt';
+  a.download = filename;
   document.body.appendChild(a);
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(a.href), 2000);
 }
 
+function exportNote(id) {
+  const note = state.notes.find((n) => n.id === id);
+  if (!note) return;
+  const slug = String(note.sectionTitle || 'note').toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40) || 'note';
+  downloadTextFile(`bolkeseekho-${slug}.txt`, `${formatNoteText(note)}\n`);
+}
+
+function exportNotes() {
+  if (!state.notes.length) { toast('No notes yet.'); return; }
+  const body = state.notes.map(formatNoteText).join('\n\n----\n\n');
+  downloadTextFile('bolkeseekho-notes.txt', `BolkeSeekho revision notes\n\n${body}\n`);
+}
+
 // ---------- rendering ----------
 function render() {
+  document.body.dataset.screen = state.screen;
   renderTop();
   renderScreen();
   renderChips();
   renderMic();
-  document.documentElement.lang = HTML_LANG[L()] || 'en';
+  renderAudioControls();
+  document.documentElement.lang = HTML_LANG[UI()] || 'en';
 }
 
+function renderLangMenu() {
+  const uiLang = UI();
+  els.langMenu.innerHTML = `
+    <div class="lang-popover-head">${esc(t('uiInterfaceLang', uiLang))}</div>
+    <div class="lang-popover-list">
+      ${LANG_ORDER.map((k) => `
+        <button type="button" class="lang-option${k === uiLang ? ' active' : ''}" data-set-ui-lang="${k}" ${k === uiLang ? 'aria-current="true"' : ''}>
+          <span class="lang-native">${esc(LANG_META[k].native)}</span>
+          <span class="lang-en">${esc(LANG_META[k].label)}</span>
+        </button>`).join('')}
+    </div>`;
+}
+
+const ICON_CLOUD_OFF = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M17.5 19H7a4.5 4.5 0 0 1-.4-8.98A6 6 0 0 1 18.2 9.5 3.5 3.5 0 0 1 17.5 19z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M3 3l18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>';
+const ICON_CLOUD_ON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M17.5 19H7a4.5 4.5 0 0 1-.4-8.98A6 6 0 0 1 18.2 9.5 3.5 3.5 0 0 1 17.5 19z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M9.5 14l2 2 3.5-4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
 function renderTop() {
-  els.langPill.textContent = state.lang ? LANG_META[state.lang].native : 'Language';
-  els.aiPill.innerHTML = state.ai.enabled ? 'AI: Claude' : 'Offline<span class="ai-extra"> · key not set</span>';
+  const uiLang = UI();
+  const isOnboarding = state.screen === 'onboarding';
+  els.langBtn.hidden = isOnboarding;
+  if (isOnboarding && els.langMenu.matches?.(':popover-open')) els.langMenu.hidePopover?.();
+  const langTitle = t('uiLangSummary', uiLang, { ui: LANG_META[uiLang].native, narration: LANG_META[L()].native });
+  els.langBtn.title = langTitle;
+  els.langBtn.setAttribute('aria-label', langTitle);
+  const aiLabel = state.ai.enabled ? t('uiAiActive', uiLang) : `${t('uiOffline', uiLang)} · ${t('uiKeyNotSet', uiLang)}`;
+  els.aiPill.innerHTML = state.ai.enabled ? ICON_CLOUD_ON : ICON_CLOUD_OFF;
   els.aiPill.classList.toggle('on', Boolean(state.ai.enabled));
+  els.aiPill.setAttribute('aria-label', aiLabel);
   els.aiPill.title = state.ai.enabled
     ? `Open questions, fresh explanations and grading use ${state.ai.model || 'Claude'}.`
-    : 'ANTHROPIC_API_KEY is not set. Commands, built-in explanations, glossary answers and rubric grading all work offline.';
-  els.streakPill.textContent = `🔥 ${state.streak.count || 0}`;
+    : 'Offline mode (ANTHROPIC_API_KEY is not set). Built-in explanations, glossary answers and rubric grading all work offline.';
+  els.settingsBtn.setAttribute('aria-label', t('uiSettings', uiLang));
+  els.settingsBtn.title = t('uiSettings', uiLang);
   const { mastered, total } = progress();
-  els.progressFill.style.width = `${total ? Math.round((100 * mastered) / total) : 0}%`;
-  els.progressLabel.textContent = `${mastered} / ${total} sections mastered`;
+  const pct = total ? Math.round((100 * mastered) / total) : 0;
+  els.streakPill.textContent = `🔥 ${mastered}`;
+  els.streakPill.title = t('uiFinishedTooltip', uiLang);
+  els.progressFill.style.width = `${pct}%`;
+  els.progressLabel.textContent = t('uiProgress', uiLang, { done: mastered, total });
+  if (els.globalMilestone) els.globalMilestone.textContent = t('uiGlobalMilestone', uiLang, { pct });
+  renderLangMenu();
 }
 
 function renderScreen() {
-  const keep = state.screen === 'paste' ? { title: $('#customTitle')?.value, text: $('#customText')?.value } : null;
   const views = { onboarding: viewOnboarding, library: viewLibrary, study: viewStudy, feynman: viewFeynman, notes: viewNotes, paste: viewPaste };
   els.screen.innerHTML = (views[state.screen] || viewLibrary)();
   els.screen.dataset.screen = state.screen;
-  if (keep) {
-    if (keep.title != null) $('#customTitle').value = keep.title;
-    if (keep.text != null) $('#customText').value = keep.text;
-  }
   if (state.screen === 'feynman' && ['confirm', 'fix', 'result'].includes(state.feynman?.phase)) {
     requestAnimationFrame(() => els.screen.querySelector('[data-focus]')?.scrollIntoView({ block: 'end', behavior: 'smooth' }));
   }
 }
 
 function viewOnboarding() {
+  const pick = state.pendingLang;
+  if (pick) {
+    return `
+    <section class="onboard">
+      <div class="card onboard-confirm">
+        <p class="eyebrow">${esc(t('uiOnboardEyebrow', pick))}</p>
+        <h1>${esc(t('uiConfirmLangTitle', pick))}</h1>
+        <p class="muted onboard-sub">${esc(t('uiConfirmLangBody', pick, { lang: LANG_META[pick].native }))}</p>
+        <div class="actions">
+          <button class="primary" type="button" data-action="confirmOnboardLang">${esc(t('uiContinue', pick))} (${esc(LANG_META[pick].native)})</button>
+          <button class="ghost" type="button" data-action="cancelOnboardLang">${esc(t('uiChange', pick))}</button>
+        </div>
+      </div>
+    </section>`;
+  }
   const langs = [
-    ['Hinglish', 'Hinglish', 'Hindi + English, Roman script'],
-    ['हिंदी', 'हिंदी', 'Hindi'],
-    ['தமிழ்', 'தமிழ்', 'Tamil'],
-    ['বাংলা', 'বাংলা', 'Bengali'],
-    ['English', 'English', 'Simple English'],
+    ['hinglish', 'Hinglish', 'Hindi + English, Roman script'],
+    ['hi', 'हिंदी', 'Hindi'],
+    ['ta', 'தமிழ்', 'Tamil'],
+    ['bn', 'বাংলা', 'Bengali'],
+    ['en', 'English', 'Simple English'],
   ];
   return `
   <section class="onboard">
-    <p class="eyebrow">Bolke seekho · learn by speaking</p>
-    <h1>Which language do you think in?</h1>
-    <div class="multi">
-      <p lang="hi">आप किस भाषा में सोचते हैं?</p>
-      <p lang="ta">நீங்கள் எந்த மொழியில் யோசிக்கிறீர்கள்?</p>
-      <p lang="bn">তুমি কোন ভাষায় ভাবো?</p>
+    <div class="onboard-hero">
+      <p class="eyebrow">${esc(t('uiOnboardEyebrow', 'en'))}</p>
+      <h1>${esc(t('uiOnboardTitle', 'en'))}</h1>
+      <p class="muted onboard-sub">${esc(t('uiOnboardSubtitle', 'en'))}</p>
     </div>
     <div class="lang-grid">
-      ${langs.map(([say, big, small]) => `<button class="lang-card" data-say="${esc(say)}"><b>${esc(big)}</b><span>${esc(small)}</span></button>`).join('')}
-    </div>
-    <div class="card howto">
-      <h2>Three ways to talk to it</h2>
-      <ol>
-        <li><b>Wispr Flow (best):</b> hold your Flow hotkey and speak. The box at the bottom always has focus, so your words land there and send themselves after a short pause.</li>
-        <li><b>Mic button:</b> tap it once for hands-free mode in Chrome or Edge. It listens again after every reply.</li>
-        <li><b>Keyboard:</b> type and press Enter.</li>
-      </ol>
-      <p class="muted">Answer now: say “Hinglish”, “தமிழ்”, “বাংলা”…</p>
+      ${langs.map(([code, big, small]) => `<button class="lang-card" type="button" data-pick-lang="${code}"><b>${esc(big)}</b><span>${esc(small)}</span></button>`).join('')}
     </div>
   </section>`;
 }
 
 function viewLibrary() {
+  const uiLang = UI();
+  const narrationLang = L();
   const cards = chapters().map((c) => {
     const done = c.sections.filter((s) => (state.mastery[s.id]?.best ?? 0) >= PASS_SCORE).length;
     const pct = Math.round((100 * done) / c.sections.length);
+    const milestoneKey = done === c.sections.length ? 'uiMilestoneDone' : done > 0 ? 'uiMilestoneProgress' : 'uiMilestoneNew';
+    const milestoneCls = done === c.sections.length ? 'done' : done > 0 ? 'active' : 'new';
     return `
       <div class="chapter-card${c.custom ? ' custom' : ''}">
         <button class="chapter-open" data-say="open ${esc(c.title)}">
-          <span class="subject">${esc(c.subject)}</span>
+          <div class="chapter-top-row">
+            <span class="subject">${esc(c.subject)}</span>
+            <span class="chapter-milestone ${milestoneCls}">${esc(t(milestoneKey, uiLang))} · ${pct}%</span>
+          </div>
           <b>${esc(c.title)}</b>
           <span class="meter" aria-hidden="true"><span style="width:${pct}%"></span></span>
-          <span class="meta">${done} / ${c.sections.length} sections mastered</span>
+          <span class="meta">${esc(t('uiProgress', uiLang, { done, total: c.sections.length }))}</span>
         </button>
-        ${c.custom ? `<button class="icon-btn small" data-action="deleteCustom" data-id="${esc(c.id)}" aria-label="Delete ${esc(c.title)}">✕</button>` : ''}
+        <button class="icon-btn small chapter-del" type="button" data-action="askDeleteChapter" data-id="${esc(c.id)}" aria-label="${esc(t('uiDeleteConfirm', uiLang))}: ${esc(c.title)}" title="${esc(t('uiDeleteConfirm', uiLang))}">✕</button>
       </div>`;
   }).join('');
   return `
   <section class="library">
-    <h1>Chapters</h1>
-    <p class="muted">The textbook stays in English. Explanations, hints and feedback come in ${esc(LANG_META[L()].native)}.</p>
+    <div class="library-head">
+      <div>
+        <h1>${esc(t('uiChaptersTitle', uiLang))}</h1>
+        <p class="muted">${esc(t('uiChaptersSub', uiLang, { lang: LANG_META[narrationLang].native }))}</p>
+        <span class="lang-mode-pill">${esc(t('uiLangSummary', uiLang, { ui: LANG_META[uiLang].native, narration: LANG_META[narrationLang].native }))}</span>
+      </div>
+      <button class="primary add-inline-btn" type="button" data-action="paste">＋ ${esc(t('uiAddChapterBtn', uiLang))}</button>
+    </div>
     <div class="chapter-list">
       ${cards}
-      <button class="chapter-card add" data-action="paste"><b>＋ Add your own text</b><span class="meta">Paste a page from your notes or textbook</span></button>
+      <button class="chapter-card add" type="button" data-action="paste"><b>＋ ${esc(t('uiAddChapterTitle', uiLang))}</b><span class="meta">${esc(t('uiAddChapterSub', uiLang))}</span></button>
     </div>
   </section>`;
 }
@@ -887,9 +1187,37 @@ function passageHtml(sec, glossary) {
   }).join(' ');
 }
 
+function renderSectionMedia(sec, uiLang) {
+  const subs = Array.isArray(sec.subSections) && sec.subSections.length
+    ? `<div class="sec-subs">${sec.subSections.map((sub) => `
+        <div class="sec-sub">
+          ${sub.title ? `<h3>${esc(sub.title)}</h3>` : ''}
+          ${sub.text ? `<p>${esc(sub.text)}</p>` : ''}
+        </div>`).join('')}</div>`
+    : '';
+  const imgs = Array.isArray(sec.images) && sec.images.length
+    ? `<div class="sec-media-grid">${sec.images.map((img) => `
+        <figure class="sec-media-card">
+          <img src="${esc(img.src)}" alt="${esc(img.name || 'Section image')}" loading="lazy">
+          ${img.name ? `<figcaption class="meta">${esc(img.name)}</figcaption>` : ''}
+        </figure>`).join('')}</div>`
+    : '';
+  const vids = Array.isArray(sec.videos) && sec.videos.length
+    ? `<div class="sec-videos">${sec.videos.map((v) => {
+        const isFile = /\.(mp4|webm|ogg)(\?|$)/i.test(v.url) || v.url.startsWith('data:video/');
+        return isFile
+          ? `<video class="sec-video-player" controls src="${esc(v.url)}"></video>`
+          : `<a class="sec-video-link" href="${esc(v.url)}" target="_blank" rel="noopener noreferrer">${esc(t('uiVideosLabel', uiLang))}: ${esc(v.url)}</a>`;
+      }).join('')}</div>`
+    : '';
+  return `${subs}${imgs}${vids}`;
+}
+
 function viewStudy() {
   const ch = currentChapter();
   if (!ch) return viewLibrary();
+  const lang = L();
+  const uiLang = UI();
   const sec = currentSection();
   const lower = sec.text.toLowerCase();
   const terms = ch.glossary.filter((g) => lower.includes(g.term.toLowerCase()));
@@ -899,17 +1227,20 @@ function viewStudy() {
     return `<button class="tab ${cls}" data-say="section ${i + 1}" aria-current="${i === state.sectionIdx}">${i + 1}${best >= PASS_SCORE ? ' ✓' : ''}</button>`;
   }).join('');
   const ex = state.explainText;
+  const hasNotes = state.notes.some((n) => n.sectionId === sec.id);
   return `
   <section class="study">
-    <nav class="crumbs"><button class="link" data-say="chapters">Chapters</button><span>/</span><span>${esc(ch.title)}</span></nav>
+    <nav class="crumbs"><button class="link" data-say="chapters">${esc(t('uiChaptersTitle', uiLang))}</button><span>/</span><span>${esc(ch.title)}</span></nav>
     <div class="tabs" role="tablist" aria-label="Sections">${tabs}</div>
     <h1 class="sec-title">${esc(sec.title)}</h1>
     <article class="passage" id="passage" lang="en">${passageHtml(sec, ch.glossary)}</article>
-    ${terms.length ? `<div class="terms"><span class="label">Key terms</span>${terms.map((g) => `<button class="term-chip" data-say="What is ${esc(g.term)}?">${esc(g.term)}</button>`).join('')}</div>` : ''}
-    ${ex ? `<div class="card explain" id="explainCard" data-focus><div class="badge">${esc(LANG_META[ex.lang]?.native || ex.lang)} · ${ex.by === 'ai' ? 'Claude' : 'built-in explanation'}</div><p lang="${HTML_LANG[ex.lang] || 'en'}">${esc(ex.text)}</p></div>` : ''}
+    ${renderSectionMedia(sec, uiLang)}
+    ${terms.length ? `<div class="terms"><span class="label">${esc(t('uiKeyTerms', uiLang))}</span>${terms.map((g) => `<button class="term-chip" data-say="What is ${esc(g.term)}?">${esc(g.term)}</button>`).join('')}</div>` : ''}
+    ${ex ? `<div class="card explain" id="explainCard" data-focus><div class="badge">${esc(LANG_META[ex.lang]?.native || ex.lang)} · ${ex.by === 'ai' ? 'Claude' : esc(t('uiBuiltInExplain', uiLang))}</div><p lang="${HTML_LANG[ex.lang] || 'en'}">${esc(ex.text)}</p></div>` : ''}
     <div class="actions">
-      <button class="primary" data-say="test me">Spoken Feynman Check</button>
-      <button class="ghost" data-say="explain">Explain in ${esc(LANG_META[L()].native)}</button>
+      <button class="primary" data-say="test me">${esc(t('uiFeynmanBtn', uiLang))}</button>
+      <button class="ghost" data-say="explain">${esc(t('uiExplainBtn', uiLang, { lang: LANG_META[lang].native }))}</button>
+      ${hasNotes ? `<button class="ghost" type="button" data-action="openSectionNotes" data-sec-id="${esc(sec.id)}">✓ ${esc(t('uiViewSectionNotes', uiLang))}</button>` : ''}
     </div>
   </section>`;
 }
@@ -925,59 +1256,131 @@ function ring(score) {
   </svg>`;
 }
 
+function narrateCoach(text) {
+  if (!text) return;
+  if (state.speaking && state.coachPlayingText === text) {
+    speaker.togglePause();
+    renderScreen();
+    return;
+  }
+  state.coachPlayingText = text;
+  say(text, { forceSpeak: true, silent: false }).finally(() => {
+    if (state.coachPlayingText === text && !state.speaking) {
+      state.coachPlayingText = '';
+      if (state.screen === 'feynman') renderScreen();
+    }
+  });
+}
+
+function coachNarrateBtn(text, uiLang) {
+  const isThisPlaying = state.speaking && !state.paused && state.coachPlayingText === text;
+  return `<button class="icon-btn small coach-play-btn" type="button" data-action="narrateCoach" data-narrate="${esc(text)}" aria-label="${esc(t('uiNarrateMessage', uiLang))}" title="${esc(t('uiNarrateMessage', uiLang))}">${isThisPlaying ? ICON_PAUSE : ICON_PLAY}</button>`;
+}
+
 function viewFeynman() {
   const ch = currentChapter();
   const sec = currentSection();
   const f = state.feynman;
   const lang = L();
-  let body = '';
+  const uiLang = UI();
+  const concepts = (sec.concepts || []).map((c) => c.label).filter(Boolean);
+  const promptText = t('feynmanPrompt', lang, { title: plain(sec.title) });
+  let thread = `
+    <div class="rp-turn coach">
+      <div class="rp-avatar">SC</div>
+      <div class="rp-bubble">
+        <div class="rp-bubble-head">
+          <span class="rp-who">${esc(t('uiStudyCoachLabel', uiLang))}</span>
+          ${coachNarrateBtn(promptText, uiLang)}
+        </div>
+        <p>${esc(promptText)}</p>
+      </div>
+    </div>`;
+
   if (f.phase === 'listen') {
-    body = `
-      <div class="listen-orb" aria-hidden="true"><span></span><span></span><span></span></div>
-      <p class="big">${state.listening ? 'Listening…' : 'Hold your Wispr Flow key and explain for 20–40 seconds.'}</p>
-      <p class="muted">Mix languages freely. Pauses are fine: it waits ${state.settings.sendDelay + 1.5} seconds before sending.</p>
-      ${f.transcript ? `<blockquote class="transcript">${esc(f.transcript)}</blockquote>` : ''}`;
+    thread += `
+    <div class="rp-turn user">
+      <div class="rp-bubble live">
+        <div class="rp-live-head">
+          <span class="rp-dot${state.listening ? ' on' : ''}"></span>
+          <span>${state.listening ? esc(t('uiListeningStatus', uiLang)) : esc(t('uiFeynmanSpeakPrompt', uiLang))}</span>
+        </div>
+        <p class="muted small">${esc(t('uiSendPause', uiLang))}: ${state.settings.sendDelay + 1.5} ${esc(t('uiSeconds', uiLang))}</p>
+        ${f.transcript ? `<blockquote class="transcript">${esc(f.transcript)}</blockquote>` : ''}
+      </div>
+      <div class="rp-avatar user">${esc(t('uiYou', uiLang).slice(0, 2).toUpperCase())}</div>
+    </div>`;
   } else if (f.phase === 'confirm' || f.phase === 'fix') {
     const { sure, unsure } = readbackParts(f.analysis);
-    body = `
-      <div class="card" data-focus>
-        <h3>You said</h3>
-        <blockquote class="transcript">${esc(f.transcript)}</blockquote>
-        <h3>Key terms I heard</h3>
+    thread += `
+    <div class="rp-turn user">
+      <div class="rp-bubble">
+        <span class="rp-who">${esc(t('uiYouSaid', uiLang))}</span>
+        <p>${esc(f.transcript)}</p>
+      </div>
+      <div class="rp-avatar user">${esc(t('uiYou', uiLang).slice(0, 2).toUpperCase())}</div>
+    </div>
+    <div class="rp-turn coach" data-focus>
+      <div class="rp-avatar">SC</div>
+      <div class="rp-bubble">
+        <div class="rp-bubble-head">
+          <span class="rp-who">${esc(t('uiKeyTermsHeard', uiLang))}</span>
+          ${coachNarrateBtn(f.phase === 'fix' ? t('fixAsk', lang) : t('readbackAsk', lang), uiLang)}
+        </div>
         <div class="heard">
           ${sure.map((s) => `<span class="heard-term ok">✓ ${esc(s)}</span>`).join('')}
           ${unsure.map((u) => `<span class="heard-term unsure">? “${esc(u.heard)}” → ${esc(u.term)}</span>`).join('')}
-          ${!sure.length && !unsure.length ? '<span class="muted">none yet</span>' : ''}
+          ${!sure.length && !unsure.length ? `<span class="muted">${esc(t('uiNoneYet', uiLang))}</span>` : ''}
         </div>
-        <p class="big">${f.phase === 'fix' ? 'Say the word I got wrong, or “grade”.' : 'Say “yes” to grade, or “no” to fix a word.'}</p>
-        <p class="muted">Words I was unsure about can only earn marks. They never cost you any.</p>
-      </div>`;
+        <p class="rp-ask">${esc(f.phase === 'fix' ? t('fixAsk', lang) : t('readbackAsk', lang))}</p>
+      </div>
+    </div>`;
   } else if (f.phase === 'grading') {
-    body = '<div class="grading"><span class="spinner" aria-hidden="true"></span><p class="big">Checking your explanation…</p></div>';
+    thread += '<div class="grading"><span class="spinner" aria-hidden="true"></span><p class="big">' + esc(t('uiChecking', uiLang)) + '</p></div>';
   } else if (f.phase === 'result') {
     const r = f.result;
-    body = `
-      <div class="card result" data-focus>
-        ${ring(r.score)}
-        <div class="result-body">
-          <h3>You got right</h3>
-          ${r.right.length ? `<ul>${r.right.map((x) => `<li lang="${HTML_LANG[lang]}">${esc(x)}</li>`).join('')}</ul>` : `<p class="muted">${esc(t('nothingYet', lang))}</p>`}
-          ${r.fix ? `<h3>Check this</h3><p lang="${HTML_LANG[lang]}">${esc(r.fix)}</p>` : ''}
-          ${r.gap ? `<h3>One gap</h3><p>${esc(r.gap)}</p>` : ''}
-          ${r.hint ? `<h3>Hint</h3><p lang="${HTML_LANG[lang]}">${esc(r.hint)}</p>` : ''}
-          ${r.copied ? `<p class="flag">${esc(t('copied', lang))}</p>` : ''}
-        </div>
+    thread += `
+    <div class="rp-turn user">
+      <div class="rp-bubble">
+        <span class="rp-who">${esc(t('uiYouSaid', uiLang))}</span>
+        <p>${esc(f.transcript)}</p>
       </div>
-      ${r.passed ? `<div class="card notes-preview"><h3>Saved exam-ready English notes</h3><ul>${r.notes.map((n) => `<li>${esc(n)}</li>`).join('')}</ul></div>` : ''}
-      <p class="graded-by">Graded by ${r.gradedBy === 'ai' ? `Claude (${esc(state.ai.model || 'AI')}), with the rubric's copy and length checks` : 'the offline rubric: key concepts, misconceptions, copy check'}.</p>`;
+      <div class="rp-avatar user">${esc(t('uiYou', uiLang).slice(0, 2).toUpperCase())}</div>
+    </div>
+    <div class="rp-turn coach" data-focus>
+      <div class="rp-avatar">SC</div>
+      <div class="rp-bubble result-card">
+        <div class="card result">
+          ${ring(r.score)}
+          <div class="result-body">
+            <h3>${esc(t('uiGotRight', uiLang))}</h3>
+            ${r.right.length ? `<ul>${r.right.map((x) => `<li lang="${HTML_LANG[lang]}">${esc(x)}</li>`).join('')}</ul>` : `<p class="muted">${esc(t('nothingYet', lang))}</p>`}
+            ${r.fix ? `<h3>${esc(t('uiCheckThis', uiLang))}</h3><p lang="${HTML_LANG[lang]}">${esc(r.fix)}</p>` : ''}
+            ${r.gap ? `<h3>${esc(t('uiOneGap', uiLang))}</h3><p>${esc(r.gap)}</p>` : ''}
+            ${r.hint ? `<h3>${esc(t('uiHint', uiLang))}</h3><p lang="${HTML_LANG[lang]}">${esc(r.hint)}</p>` : ''}
+            ${r.copied ? `<p class="flag">${esc(t('copied', lang))}</p>` : ''}
+          </div>
+        </div>
+        ${r.passed ? `<div class="card notes-preview"><h3>${esc(t('uiSavedNotes', uiLang))}</h3><ul>${r.notes.map((n) => `<li>${esc(n)}</li>`).join('')}</ul></div>` : ''}
+        <p class="graded-by">${r.gradedBy === 'ai' ? `Claude (${esc(state.ai.model || 'AI')})` : 'Offline rubric'}</p>
+      </div>
+    </div>`;
   }
+
   return `
-  <section class="feynman">
-    <nav class="crumbs"><button class="link" data-say="chapters">Chapters</button><span>/</span><button class="link" data-say="go back">${esc(ch.title)}</button></nav>
-    <span class="badge">Spoken Feynman Check · attempt ${f.attempt}</span>
-    <h1>Explain “${esc(sec.title)}” in your own words</h1>
-    <p class="muted">As if teaching a friend, in Hinglish, Hindi, Tamil, Bengali or English.</p>
-    ${body}
+  <section class="feynman roleplay">
+    <nav class="crumbs"><button class="link" data-say="chapters">${esc(t('uiChaptersTitle', uiLang))}</button><span>/</span><button class="link" data-say="go back">${esc(ch.title)}</button></nav>
+    <div class="card rp-brief">
+      <div class="rp-meta-row">
+        <span class="badge">${esc(t('uiRolePlayBadge', uiLang, { n: f.attempt }))}</span>
+        <span class="rp-pill">${esc(t('uiRolePlayYourRole', uiLang))}</span>
+        <span class="rp-pill">${esc(t('uiRolePlayCoach', uiLang))}</span>
+      </div>
+      <h1>${esc(t('uiRolePlayScenario', uiLang, { title: sec.title }))}</h1>
+      <p class="muted small">${esc(t('uiRolePlayGoal', uiLang, { n: Math.max(1, concepts.length) }))}</p>
+      ${concepts.length ? `<div class="rp-concepts"><span class="label">${esc(t('uiConceptsLabel', uiLang))}:</span>${concepts.map((c) => `<span class="rp-concept">${esc(c)}</span>`).join('')}</div>` : ''}
+    </div>
+    <div class="rp-thread">${thread}</div>
   </section>`;
 }
 
@@ -1000,37 +1403,220 @@ function metricsCard() {
   </section>`;
 }
 
+function narrateNote(id) {
+  const note = state.notes.find((n) => n.id === id);
+  if (!note || !note.bullets?.length) return;
+  if (state.speaking && state.notePlayingId === id) {
+    speaker.togglePause();
+    return;
+  }
+  state.notePlayingId = id;
+  const lang = L();
+  const text = formatBulletsForNarration(note.bullets, lang);
+  say(text, { lang, voiceLang: lang, forceSpeak: true, silent: false }).finally(() => {
+    if (state.notePlayingId === id && !state.speaking) {
+      state.notePlayingId = '';
+      if (state.screen === 'notes') renderScreen();
+    }
+  });
+}
+
 function viewNotes() {
-  const notes = state.notes.map((n) => `
-    <article class="card note">
-      <header><b>${esc(n.sectionTitle)}</b><span class="score ${n.score >= PASS_SCORE ? 'pass' : ''}">${n.score}/10</span></header>
-      <p class="meta">${esc(n.chapterTitle)} · ${fmtDate(n.createdAt)} · re-check on ${fmtDate(n.recheckAt)} · ${n.gradedBy === 'ai' ? 'AI-graded' : 'rubric-graded'}</p>
-      <ul>${n.bullets.map((b) => `<li>${esc(b)}</li>`).join('')}</ul>
-      <details><summary>In your words (${esc(LANG_META[n.lang]?.native || n.lang)})</summary><blockquote lang="${HTML_LANG[n.lang] || 'en'}">${esc(n.original)}</blockquote></details>
-    </article>`).join('');
+  const uiLang = UI();
+  const list = state.notesSectionId ? state.notes.filter((n) => n.sectionId === state.notesSectionId) : state.notes;
+  const notes = list.map((n) => {
+    const isPlaying = state.speaking && !state.paused && state.notePlayingId === n.id;
+    return `
+    <article class="card note" id="note-${esc(n.sectionId)}">
+      <header>
+        <b>${esc(n.sectionTitle)}</b>
+        <div class="note-head-actions">
+          <span class="score ${n.score >= PASS_SCORE ? 'pass' : ''}">${n.score}/10</span>
+          <button class="icon-btn small note-play-btn" type="button" data-action="narrateNote" data-id="${esc(n.id)}" aria-label="${esc(t('uiNarrateNotes', uiLang))}" title="${esc(t('uiNarrateNotes', uiLang))}">${isPlaying ? ICON_PAUSE : ICON_PLAY}</button>
+        </div>
+      </header>
+      <p class="meta">${esc(n.chapterTitle)} · ${fmtDate(n.createdAt)} · re-check on ${fmtDate(n.recheckAt)}</p>
+      <div class="note-section">
+        <span class="note-label">${esc(t('uiStudentSaid', uiLang))} (${esc(LANG_META[n.lang]?.native || n.lang)})</span>
+        <blockquote lang="${HTML_LANG[n.lang] || 'en'}">${esc(n.original)}</blockquote>
+      </div>
+      <div class="note-section">
+        <span class="note-label">${esc(t('uiRevisionBullets', uiLang))}</span>
+        <ul>${n.bullets.map((b) => `<li>${esc(b)}</li>`).join('')}</ul>
+      </div>
+    </article>`;
+  }).join('');
   return `
   <section class="notes">
-    <nav class="crumbs"><button class="link" data-say="chapters">Chapters</button><span>/</span><span>Notes</span></nav>
-    <h1>Revision notes</h1>
-    ${notes || `<div class="card empty"><p>${esc(t('noNotes', L()))}</p></div>`}
-    ${state.notes.length ? '<div class="actions"><button class="ghost" data-action="exportNotes">Download notes (.txt)</button></div>' : ''}
+    <nav class="crumbs"><button class="link" data-say="chapters">${esc(t('uiChaptersTitle', uiLang))}</button><span>/</span><span>${esc(t('uiNotesCrumb', uiLang))}</span></nav>
+    <div class="notes-head">
+      <h1>${esc(t('uiNotesTitle', uiLang))}</h1>
+      ${state.notes.length ? `<button class="icon-btn" type="button" data-action="exportNotes" aria-label="${esc(t('uiDownloadNotes', uiLang))}" title="${esc(t('uiDownloadNotes', uiLang))}">${ICON_DOWNLOAD}</button>` : ''}
+    </div>
+    ${notes || `<div class="card empty"><p>${esc(t('noNotes', uiLang))}</p></div>`}
     ${metricsCard()}
   </section>`;
 }
 
+async function extractPdfText(file) {
+  const buf = await file.arrayBuffer();
+  try {
+    const res = await fetch('/api/extract-pdf', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/pdf' },
+      body: buf,
+    });
+    if (res.ok) {
+      const data = await res.json().catch(() => null);
+      if (data?.ok && data.text) return data.text;
+    }
+  } catch {
+    /* fall back to client-side extractor */
+  }
+  return extractPdfTextFromBytes(new Uint8Array(buf));
+}
+
+function loadDemoBook() {
+  state.draftChapterTitle = DEMO_BOOK.title;
+  state.draftSections = [{ title: '', text: DEMO_BOOK.text, subSections: [], images: [], videos: [] }];
+  state.uploadedFileName = 'electric-circuits-demo.txt';
+  renderScreen();
+  updateBookPreview();
+}
+
+function updateBookPreview() {
+  const uiLang = UI();
+  const title = (state.draftChapterTitle || '').trim() || 'My book';
+  const text = state.draftSections.map((s) => s.text).join('\n\n');
+  const previewEl = $('#bookPreview');
+  if (!previewEl) return;
+  if (wordCount(text) < 25) { previewEl.textContent = ''; return; }
+  const parsed = parseBookChapters(title, text);
+  const parts = state.draftSections.length > 1
+    ? state.draftSections.length
+    : parsed.reduce((sum, ch) => sum + Math.max(1, Math.min(8, Math.ceil(wordCount(ch.text) / 120))), 0);
+  previewEl.textContent = t('uiBookDetected', uiLang, { chapters: state.draftSections.length > 1 ? 1 : parsed.length, parts });
+}
+
+async function loadChapterFile(file) {
+  const uiLang = UI();
+  if (!file) return;
+  if (file.size > 10 * 1024 * 1024) {
+    toast(t('uiUploadError', uiLang));
+    return;
+  }
+  const statusEl = $('#uploadStatus');
+  const isPdf = file.name.toLowerCase().endsWith('.pdf') || file.type === 'application/pdf';
+  try {
+    if (isPdf && statusEl) statusEl.textContent = t('uiPdfReading', uiLang);
+    const raw = isPdf ? await extractPdfText(file) : await file.text();
+    const cleaned = raw.replace(/\u0000/g, '').trim();
+    if (!cleaned) {
+      if (statusEl) statusEl.textContent = '';
+      toast(t('uiUploadError', uiLang));
+      return;
+    }
+    if (!state.draftChapterTitle.trim()) {
+      state.draftChapterTitle = file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim().slice(0, 80);
+    }
+    const targetIdx = Math.max(0, state.draftSections.length - 1);
+    state.draftSections[targetIdx].text = cleaned.slice(0, 60000);
+    state.uploadedFileName = file.name;
+    renderScreen();
+    updateBookPreview();
+  } catch {
+    if (statusEl) statusEl.textContent = '';
+    toast(t('uiUploadError', uiLang));
+  }
+}
+
+function loadDraftImage(sectionIdx, file) {
+  if (!file || !file.type.startsWith('image/')) return;
+  if (file.size > 2 * 1024 * 1024) { toast('Image must be under 2 MB.'); return; }
+  const reader = new FileReader();
+  reader.onload = () => {
+    const sec = state.draftSections[sectionIdx];
+    if (!sec) return;
+    sec.images.push({ name: file.name, src: String(reader.result || '') });
+    renderScreen();
+  };
+  reader.readAsDataURL(file);
+}
+
 function viewPaste() {
-  const mine = state.custom.map((c) => `<li>${esc(c.title)} · ${c.sections.length} sections <button class="link" data-action="deleteCustom" data-id="${esc(c.id)}">delete</button></li>`).join('');
+  const uiLang = UI();
+  const mine = state.custom.map((c) => `<li>${esc(c.title)} · ${c.sections.length} sections <button class="link" data-action="askDeleteChapter" data-id="${esc(c.id)}">${esc(t('uiDelete', uiLang))}</button></li>`).join('');
+  const sectionsHtml = state.draftSections.map((sec, sIdx) => `
+    <div class="card draft-sec" data-sidx="${sIdx}">
+      <div class="draft-sec-head">
+        <span class="badge">Section ${sIdx + 1}</span>
+        ${state.draftSections.length > 1 ? `<button class="icon-btn small" type="button" data-action="removeDraftSection" data-sidx="${sIdx}" aria-label="${esc(t('uiDelete', uiLang))}">✕</button>` : ''}
+      </div>
+      <input class="draft-sec-title" data-sidx="${sIdx}" maxlength="80" value="${esc(sec.title)}" placeholder="${esc(t('uiSectionTitlePlaceholder', uiLang))}">
+      <textarea class="draft-sec-text" data-sidx="${sIdx}" rows="5" maxlength="60000" placeholder="${esc(t('uiTextPlaceholder', uiLang))}">${esc(sec.text)}</textarea>
+      ${sec.subSections.length ? `<div class="draft-subs">${sec.subSections.map((sub, subIdx) => `
+        <div class="draft-sub">
+          <div class="draft-sub-row">
+            <input class="draft-sub-title" data-sidx="${sIdx}" data-subidx="${subIdx}" maxlength="80" value="${esc(sub.title)}" placeholder="${esc(t('uiSubSectionPlaceholder', uiLang))}">
+            <button class="icon-btn small" type="button" data-action="removeDraftSubSection" data-sidx="${sIdx}" data-subidx="${subIdx}" aria-label="${esc(t('uiDelete', uiLang))}">✕</button>
+          </div>
+          <textarea class="draft-sub-text" data-sidx="${sIdx}" data-subidx="${subIdx}" rows="2" maxlength="8000" placeholder="${esc(t('uiTextPlaceholder', uiLang))}">${esc(sub.text)}</textarea>
+        </div>`).join('')}</div>` : ''}
+      ${sec.images.length ? `<div class="draft-media-list">${sec.images.map((img, iIdx) => `
+        <div class="draft-media-chip">
+          <img src="${esc(img.src)}" alt="${esc(img.name)}">
+          <span>${esc(img.name)}</span>
+          <button class="icon-btn small" type="button" data-action="removeDraftImage" data-sidx="${sIdx}" data-midx="${iIdx}">✕</button>
+        </div>`).join('')}</div>` : ''}
+      ${sec.videos.length ? `<div class="draft-media-list">${sec.videos.map((v, vIdx) => `
+        <div class="draft-media-chip">
+          <span>🎬 ${esc(v.url)}</span>
+          <button class="icon-btn small" type="button" data-action="removeDraftVideo" data-sidx="${sIdx}" data-midx="${vIdx}">✕</button>
+        </div>`).join('')}</div>` : ''}
+      <div class="draft-toolbar">
+        <button class="icon-btn small" type="button" data-action="addDraftSubSection" data-sidx="${sIdx}" aria-label="${esc(t('uiAddSubSection', uiLang))}" title="${esc(t('uiAddSubSection', uiLang))}">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h10M4 18h10M18 14v6M15 17h6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+        </button>
+        <label class="icon-btn small" for="draftImg-${sIdx}" aria-label="${esc(t('uiAddImage', uiLang))}" title="${esc(t('uiAddImage', uiLang))}">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="8.5" cy="10" r="1.5" fill="currentColor"/><path d="M21 15l-5-5-6 6-3-3-4 4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </label>
+        <input id="draftImg-${sIdx}" class="sr-only draft-img-input" data-sidx="${sIdx}" type="file" accept="image/*">
+        <button class="icon-btn small" type="button" data-action="addDraftVideo" data-sidx="${sIdx}" aria-label="${esc(t('uiAddVideo', uiLang))}" title="${esc(t('uiAddVideo', uiLang))}">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="13" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M16 10l5-3v10l-5-3z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
+        </button>
+      </div>
+    </div>`).join('');
+
   return `
   <section class="paste">
-    <nav class="crumbs"><button class="link" data-say="chapters">Chapters</button><span>/</span><span>Add text</span></nav>
-    <h1>Add your own text</h1>
-    <p class="muted">Paste English text from a textbook, a PDF or your class notes. Offline, BolkeSeekho reads it aloud and quizzes you on its key words. With an AI key it also explains it in ${esc(LANG_META[L()].native)} and grades properly.</p>
-    <label class="field-label" for="customTitle">Title</label>
-    <input id="customTitle" maxlength="80" placeholder="e.g. Kirchhoff’s laws" autocomplete="off">
-    <label class="field-label" for="customText">Text</label>
-    <textarea id="customText" rows="10" maxlength="12000" placeholder="Paste at least a few sentences…"></textarea>
-    <div class="actions"><button class="primary" data-action="saveCustom">Add chapter</button></div>
-    ${mine ? `<h2>Your texts</h2><ul class="mine">${mine}</ul>` : ''}
+    <nav class="crumbs"><button class="link" data-say="chapters">${esc(t('uiChaptersTitle', uiLang))}</button><span>/</span><span>${esc(t('uiAddTextCrumb', uiLang))}</span></nav>
+    <h1>${esc(t('uiAddChapterTitle', uiLang))}</h1>
+    <p class="muted">${esc(t('uiAddTextSub', uiLang, { lang: LANG_META[L()].native }))}</p>
+    <div class="upload-zone" id="uploadZone">
+      <div class="upload-copy">
+        <strong>${esc(t('uiUploadLabel', uiLang))}</strong>
+        <span class="meta">${esc(t('uiUploadHintAll', uiLang))}</span>
+        <span class="upload-status" id="uploadStatus">${state.uploadedFileName ? esc(t('uiUploadLoaded', uiLang, { name: state.uploadedFileName })) : ''}</span>
+      </div>
+      <div class="upload-actions">
+        <label class="icon-btn upload-icon-btn" for="customFile" aria-label="${esc(t('uiUploadBtnAll', uiLang))}" title="${esc(t('uiUploadBtnAll', uiLang))}">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4m0 0l-4 4m4-4l4 4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+        </label>
+        <button class="icon-btn upload-icon-btn" type="button" data-action="loadDemoBook" aria-label="${esc(t('uiLoadDemoBook', uiLang))}" title="${esc(t('uiLoadDemoBook', uiLang))}">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v16H6.5A2.5 2.5 0 0 0 4 21.5z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M8 7h8M8 11h6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+      <input id="customFile" class="sr-only" type="file" accept=".pdf,.txt,.md,.csv,.text,application/pdf,text/plain,text/markdown">
+    </div>
+    <label class="field-label" for="customTitle">${esc(t('uiTitleLabel', uiLang))}</label>
+    <input id="customTitle" maxlength="80" value="${esc(state.draftChapterTitle)}" placeholder="${esc(t('uiTitlePlaceholder', uiLang))}" autocomplete="off">
+    ${sectionsHtml}
+    <p class="upload-status" id="bookPreview"></p>
+    <div class="actions">
+      <button class="ghost" type="button" data-action="addDraftSection">＋ ${esc(t('uiAddSection', uiLang))}</button>
+      <button class="primary" type="button" data-action="saveCustom">${esc(t('uiAddChapterBtn', uiLang))}</button>
+    </div>
+    ${mine ? `<h2>${esc(t('uiYourTexts', uiLang))}</h2><ul class="mine">${mine}</ul>` : ''}
   </section>`;
 }
 
@@ -1056,21 +1642,26 @@ function renderYou() {
   const y = state.you;
   if (!y) { els.you.innerHTML = ''; return; }
   const via = { dictation: 'dictated', mic: 'mic', keyboard: 'typed', chip: 'tapped', sample: 'sample answer' }[y.source] || '';
-  els.you.innerHTML = `<span class="who">You${via ? ` · ${via}` : ''}</span> ${esc(y.text.length > 240 ? `${y.text.slice(0, 240)}…` : y.text)}`;
+  els.you.innerHTML = `<span class="who">${esc(t('uiYou', UI()))}${via ? ` · ${via}` : ''}</span> ${esc(y.text.length > 240 ? `${y.text.slice(0, 240)}…` : y.text)}`;
 }
 
 function renderInterim() {
-  els.interim.textContent = state.listening ? state.interim || 'Listening…' : '';
+  els.interim.textContent = state.listening ? state.interim || t('uiListeningStatus', UI()) : '';
   els.interim.classList.toggle('show', state.listening);
 }
 
 function renderMic() {
-  els.mic.classList.toggle('on', state.handsFree);
-  els.mic.setAttribute('aria-pressed', String(state.handsFree));
-  els.mic.title = mic.supported
+  const uiLang = UI();
+  const title = mic.supported
     ? state.handsFree ? 'Hands-free is on: tap to stop listening' : 'Tap once for hands-free listening'
     : 'This browser has no speech recognition: use Wispr Flow or type';
-  els.input.placeholder = state.listening ? 'Listening… speak now' : 'Hold your Wispr Flow key and speak, or tap the mic';
+  for (const btn of [els.mic, els.headerMic]) {
+    if (!btn) continue;
+    btn.classList.toggle('on', state.handsFree);
+    btn.setAttribute('aria-pressed', String(state.handsFree));
+    btn.title = title;
+  }
+  els.input.placeholder = state.listening ? t('uiListeningPlaceholder', uiLang) : t('uiInputPlaceholder', uiLang);
 }
 
 let sendTimer = null;
@@ -1094,35 +1685,79 @@ function toast(msg) {
   toastTimer = setTimeout(() => els.toast.classList.remove('show'), 5000);
 }
 
+function renderDropdown(id, options, selectedValue) {
+  const current = options.find((o) => String(o.value) === String(selectedValue)) || options[0];
+  return `
+    <div class="custom-dd" data-dd="${esc(id)}">
+      <button type="button" class="dd-trigger" id="${esc(id)}Btn" aria-expanded="false">
+        <span>${esc(current.label)}</span>
+        <svg class="dd-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <div class="dd-menu" id="${esc(id)}Menu" hidden>
+        ${options.map((o) => `
+          <button type="button" class="dd-option${String(o.value) === String(selectedValue) ? ' active' : ''}" data-dd-target="${esc(id)}" data-dd-value="${esc(o.value)}">
+            <span>${esc(o.label)}</span>
+            ${String(o.value) === String(selectedValue) ? '<span class="dd-check">✓</span>' : ''}
+          </button>`).join('')}
+      </div>
+    </div>`;
+}
+
+function applyTextScale() {
+  const uiScale = TEXT_SCALES[state.settings.textScale] || 1;
+  const subScale = TEXT_SCALES[state.settings.subtitleScale] || 1;
+  document.documentElement.style.setProperty('--ui-scale', String(uiScale));
+  document.documentElement.style.setProperty('--subtitle-scale', String(subScale));
+}
+
 // ---------- settings ----------
 function openSettings() {
+  const uiLang = UI();
+  const narrationLang = L();
   const voices = speaker.voiceReport();
   const status = [
     `<li><b>AI:</b> ${state.ai.enabled ? `on (${esc(state.ai.model || 'Claude')})` : 'off. ANTHROPIC_API_KEY is not set, so the offline engine runs everything except open questions.'}</li>`,
     `<li><b>Speech recognition (mic button):</b> ${mic.supported ? 'available' : 'not available in this browser. Use Wispr Flow or Chrome/Edge.'}</li>`,
     `<li><b>Voices:</b> ${voices.map((v) => `${esc(LANG_META[v.lang].label)} ${v.voice ? '✓' : '✗'}`).join(' · ')}</li>`,
   ].join('');
+  const langOptions = LANG_ORDER.map((k) => ({ value: k, label: `${LANG_META[k].native} (${LANG_META[k].label})` }));
+  const delayOptions = [1.5, 2, 3, 4].map((s) => ({ value: s, label: `${s} ${t('uiSeconds', uiLang)}` }));
+  const scaleOptions = [
+    { value: 'compact', label: t('uiScaleCompact', uiLang) },
+    { value: 'standard', label: t('uiScaleStandard', uiLang) },
+    { value: 'large', label: t('uiScaleLarge', uiLang) },
+    { value: 'xlarge', label: t('uiScaleXLarge', uiLang) },
+  ];
+  els.settingsTitle.textContent = t('uiSettings', uiLang);
+  els.resetBtn.textContent = t('uiResetProgress', uiLang);
+  els.doneBtn.textContent = t('uiDone', uiLang);
   els.settingsBody.innerHTML = `
-    <label class="field-label" for="setLang">Reply language</label>
-    <select id="setLang">${LANG_ORDER.map((k) => `<option value="${k}" ${k === state.lang ? 'selected' : ''}>${esc(LANG_META[k].native)} (${esc(LANG_META[k].label)})</option>`).join('')}</select>
-    <label class="field-label" for="setRate">Speaking speed: <span id="rateVal">${state.settings.rate}×</span></label>
+    <label class="field-label">${esc(t('uiInterfaceLang', uiLang))}</label>
+    ${renderDropdown('setUiLang', langOptions, uiLang)}
+    <label class="field-label">${esc(t('uiNarrationLang', uiLang))}</label>
+    ${renderDropdown('setLang', langOptions, narrationLang)}
+    <label class="field-label">${esc(t('uiTextScale', uiLang))}</label>
+    ${renderDropdown('setTextScale', scaleOptions, state.settings.textScale || 'standard')}
+    <label class="field-label">${esc(t('uiSubtitleScale', uiLang))}</label>
+    ${renderDropdown('setSubtitleScale', scaleOptions, state.settings.subtitleScale || 'standard')}
+    <label class="field-label" for="setRate">${esc(t('uiSpeakingSpeed', uiLang))}: <span id="rateVal">${state.settings.rate}×</span></label>
     <input id="setRate" type="range" min="0.7" max="1.3" step="0.15" value="${state.settings.rate}">
-    <label class="field-label" for="setDelay">Send after a pause of</label>
-    <select id="setDelay">${[1.5, 2, 3, 4].map((s) => `<option value="${s}" ${s === state.settings.sendDelay ? 'selected' : ''}>${s} seconds</option>`).join('')}</select>
-    <label class="check"><input type="checkbox" id="setConfirm" ${state.settings.confirmTerms ? 'checked' : ''}> Read key terms back before grading</label>
-    <label class="check"><input type="checkbox" id="setVoice" ${state.settings.voiceOn ? 'checked' : ''}> Speak replies aloud</label>
+    <label class="field-label">${esc(t('uiSendPause', uiLang))}</label>
+    ${renderDropdown('setDelay', delayOptions, state.settings.sendDelay)}
+    <label class="check"><input type="checkbox" id="setConfirm" ${state.settings.confirmTerms ? 'checked' : ''}> ${esc(t('uiConfirmTerms', uiLang))}</label>
+    <label class="check"><input type="checkbox" id="setVoice" ${state.settings.voiceOn ? 'checked' : ''}> ${esc(t('uiSpeakAloud', uiLang))}</label>
     <ul class="status-list">${status}</ul>`;
-  els.settingsBody.querySelector('#setLang').addEventListener('change', (e) => { setLanguage(e.target.value); });
   els.settingsBody.querySelector('#setRate').addEventListener('input', (e) => {
     state.settings.rate = Number(e.target.value);
     $('#rateVal').textContent = `${state.settings.rate}×`;
     persist();
   });
-  els.settingsBody.querySelector('#setDelay').addEventListener('change', (e) => { state.settings.sendDelay = Number(e.target.value); persist(); });
   els.settingsBody.querySelector('#setConfirm').addEventListener('change', (e) => { state.settings.confirmTerms = e.target.checked; persist(); });
-  els.settingsBody.querySelector('#setVoice').addEventListener('change', (e) => { state.settings.voiceOn = e.target.checked; if (!e.target.checked) speaker.stop(); persist(); });
-  if (typeof els.settings.showModal === 'function') els.settings.showModal();
-  else els.settings.setAttribute('open', '');
+  els.settingsBody.querySelector('#setVoice').addEventListener('change', (e) => { state.settings.voiceOn = e.target.checked; if (!e.target.checked) speaker.stop(); persist(); renderAudioControls(); });
+  if (!els.settings.open) {
+    if (typeof els.settings.showModal === 'function') els.settings.showModal();
+    else els.settings.setAttribute('open', '');
+  }
 }
 
 let resetting = false;
@@ -1135,15 +1770,76 @@ function resetProgress() {
 
 // ---------- focus: keep the dictation field ready for Wispr Flow ----------
 function focusInput() {
-  if (coarsePointer || els.settings.open) return;
+  if (coarsePointer || state.screen !== 'feynman' || els.settings.open || els.confirmDialog?.open || els.langMenu?.matches?.(':popover-open')) return;
   const ae = document.activeElement;
   if (ae && ae !== els.input && ae.matches?.('input, textarea, select, [contenteditable="true"]')) return;
   els.input.focus({ preventScroll: true });
 }
 
+function positionLangMenuFallback() {
+  if (CSS.supports('position-area', 'block-end')) return;
+  const btn = els.langBtn.getBoundingClientRect();
+  const menu = els.langMenu.getBoundingClientRect();
+  const top = Math.min(btn.bottom + 8, window.innerHeight - menu.height - 12);
+  const left = Math.max(12, Math.min(btn.right - menu.width, window.innerWidth - menu.width - 12));
+  els.langMenu.style.top = `${Math.max(12, top)}px`;
+  els.langMenu.style.left = `${left}px`;
+}
+
 // ---------- events ----------
 function bindEvents() {
   document.addEventListener('click', (e) => {
+    const ddOpt = e.target.closest('[data-dd-target]');
+    if (ddOpt) {
+      e.preventDefault();
+      const target = ddOpt.dataset.ddTarget;
+      const val = ddOpt.dataset.ddValue;
+      if (target === 'setUiLang') { setUiLanguage(val); openSettings(); }
+      else if (target === 'setLang') { setLanguage(val); openSettings(); }
+      else if (target === 'setTextScale') { state.settings.textScale = val; applyTextScale(); persist(); openSettings(); }
+      else if (target === 'setSubtitleScale') { state.settings.subtitleScale = val; applyTextScale(); persist(); openSettings(); }
+      else if (target === 'setDelay') { state.settings.sendDelay = Number(val); persist(); openSettings(); }
+      return;
+    }
+    const ddTrigger = e.target.closest('.dd-trigger');
+    if (ddTrigger) {
+      e.preventDefault();
+      const wrap = ddTrigger.closest('.custom-dd');
+      const menu = wrap?.querySelector('.dd-menu');
+      const wasHidden = menu?.hidden;
+      document.querySelectorAll('.dd-menu').forEach((m) => { m.hidden = true; });
+      document.querySelectorAll('.dd-trigger').forEach((b) => b.setAttribute('aria-expanded', 'false'));
+      if (menu && wasHidden) {
+        menu.hidden = false;
+        ddTrigger.setAttribute('aria-expanded', 'true');
+      }
+      return;
+    }
+    if (!e.target.closest('.custom-dd')) {
+      document.querySelectorAll('.dd-menu').forEach((m) => { m.hidden = true; });
+      document.querySelectorAll('.dd-trigger').forEach((b) => b.setAttribute('aria-expanded', 'false'));
+    }
+    const pickLang = e.target.closest('[data-pick-lang]');
+    if (pickLang) {
+      e.preventDefault();
+      state.pendingLang = pickLang.dataset.pickLang;
+      renderScreen();
+      return;
+    }
+    const uiLangOpt = e.target.closest('[data-set-ui-lang]');
+    if (uiLangOpt) {
+      e.preventDefault();
+      els.langMenu.hidePopover?.();
+      setUiLanguage(uiLangOpt.dataset.setUiLang);
+      return;
+    }
+    const langOpt = e.target.closest('[data-set-lang]');
+    if (langOpt) {
+      e.preventDefault();
+      els.langMenu.hidePopover?.();
+      setLanguage(langOpt.dataset.setLang);
+      return;
+    }
     const sayEl = e.target.closest('[data-say]');
     if (sayEl) { e.preventDefault(); handleInput(sayEl.dataset.say, { source: 'chip' }); return; }
     const act = e.target.closest('[data-action]');
@@ -1152,13 +1848,115 @@ function bindEvents() {
       settings: openSettings,
       paste: goPaste,
       saveCustom,
-      deleteCustom: () => deleteCustom(act.dataset.id),
+      loadDemoBook,
+      addDraftSection: () => {
+        state.draftSections.push({ title: '', text: '', subSections: [], images: [], videos: [] });
+        renderScreen();
+      },
+      removeDraftSection: () => {
+        const idx = Number(act.dataset.sidx);
+        if (state.draftSections.length > 1) { state.draftSections.splice(idx, 1); renderScreen(); }
+      },
+      addDraftSubSection: () => {
+        const idx = Number(act.dataset.sidx);
+        state.draftSections[idx]?.subSections.push({ title: '', text: '' });
+        renderScreen();
+      },
+      removeDraftSubSection: () => {
+        const sIdx = Number(act.dataset.sidx);
+        const subIdx = Number(act.dataset.subidx);
+        state.draftSections[sIdx]?.subSections.splice(subIdx, 1);
+        renderScreen();
+      },
+      addDraftVideo: () => {
+        const sIdx = Number(act.dataset.sidx);
+        const url = window.prompt(t('uiVideoUrlPlaceholder', UI()))?.trim();
+        if (url && /^https?:\/\//i.test(url)) {
+          state.draftSections[sIdx]?.videos.push({ url });
+          renderScreen();
+        }
+      },
+      removeDraftImage: () => {
+        state.draftSections[Number(act.dataset.sidx)]?.images.splice(Number(act.dataset.midx), 1);
+        renderScreen();
+      },
+      removeDraftVideo: () => {
+        state.draftSections[Number(act.dataset.sidx)]?.videos.splice(Number(act.dataset.midx), 1);
+        renderScreen();
+      },
+      narrateCoach: () => narrateCoach(act.dataset.narrate),
+      narrateNote: () => narrateNote(act.dataset.id),
+      openSectionNotes: () => {
+        speaker.stop();
+        state.notesSectionId = act.dataset.secId || null;
+        state.screen = 'notes';
+        state.feynman = null;
+        render();
+      },
+      filterNotes: () => {
+        state.notesSectionId = act.dataset.secId || null;
+        renderScreen();
+      },
+      toggleSubs,
+      exportNote: () => exportNote(act.dataset.id),
+      askDeleteChapter: () => askDeleteChapter(act.dataset.id),
+      confirmDelete: confirmDeleteChapter,
+      cancelDelete: cancelDeleteChapter,
+      confirmOnboardLang: () => state.pendingLang && setLanguage(state.pendingLang, { syncUi: true }),
+      cancelOnboardLang: () => { state.pendingLang = null; renderScreen(); },
       exportNotes,
       mic: toggleMic,
+      togglePauseSpeak,
+      toggleMuteSpeak,
       reset: resetProgress,
       closeSettings: () => els.settings.close?.(),
     };
     actions[act.dataset.action]?.();
+  });
+  document.addEventListener('input', (e) => {
+    if (e.target.id === 'customTitle') {
+      state.draftChapterTitle = e.target.value;
+      updateBookPreview();
+    } else if (e.target.classList.contains('draft-sec-title')) {
+      const idx = Number(e.target.dataset.sidx);
+      if (state.draftSections[idx]) state.draftSections[idx].title = e.target.value;
+    } else if (e.target.classList.contains('draft-sec-text')) {
+      const idx = Number(e.target.dataset.sidx);
+      if (state.draftSections[idx]) state.draftSections[idx].text = e.target.value;
+      updateBookPreview();
+    } else if (e.target.classList.contains('draft-sub-title')) {
+      const sub = state.draftSections[Number(e.target.dataset.sidx)]?.subSections[Number(e.target.dataset.subidx)];
+      if (sub) sub.title = e.target.value;
+    } else if (e.target.classList.contains('draft-sub-text')) {
+      const sub = state.draftSections[Number(e.target.dataset.sidx)]?.subSections[Number(e.target.dataset.subidx)];
+      if (sub) sub.text = e.target.value;
+    }
+  });
+  document.addEventListener('change', (e) => {
+    if (e.target.id === 'customFile') {
+      loadChapterFile(e.target.files?.[0]);
+      e.target.value = '';
+    } else if (e.target.classList.contains('draft-img-input')) {
+      loadDraftImage(Number(e.target.dataset.sidx), e.target.files?.[0]);
+      e.target.value = '';
+    }
+  });
+  document.addEventListener('dragover', (e) => {
+    const zone = e.target.closest?.('#uploadZone');
+    if (!zone) return;
+    e.preventDefault();
+    zone.classList.add('dragover');
+  });
+  document.addEventListener('dragleave', (e) => {
+    const zone = e.target.closest?.('#uploadZone');
+    if (zone) zone.classList.remove('dragover');
+  });
+  document.addEventListener('drop', (e) => {
+    const zone = e.target.closest?.('#uploadZone');
+    if (!zone) return;
+    e.preventDefault();
+    zone.classList.remove('dragover');
+    loadChapterFile(e.dataTransfer?.files?.[0]);
   });
   document.addEventListener('pointerdown', (e) => {
     if (state.screen === 'onboarding' || !e.isPrimary) return;
@@ -1172,6 +1970,10 @@ function bindEvents() {
   window.addEventListener('focus', focusInput);
   document.addEventListener('click', () => setTimeout(focusInput, 0));
   els.settings.addEventListener('close', () => { render(); focusInput(); });
+  els.langMenu.addEventListener('toggle', (e) => {
+    if (e.newState === 'open') positionLangMenuFallback();
+    else focusInput();
+  });
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState !== 'visible') mic.abort();
     else maybeListen();
@@ -1184,6 +1986,7 @@ function bindEvents() {
 }
 
 async function boot() {
+  applyTextScale();
   bindEvents();
   const dock = document.querySelector('.dock');
   if (dock && 'ResizeObserver' in window) {

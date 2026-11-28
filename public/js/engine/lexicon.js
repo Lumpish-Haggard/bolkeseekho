@@ -46,6 +46,9 @@ const NUMBER_WORDS = {
   3: ['=3', '=three', '=third', '=teen', 'teesra', 'tisra', '=तीन', 'तीसरा', 'மூன்று', 'மூணு', '=তিন', 'তৃতীয়'],
   4: ['=4', '=four', '=fourth', '=char', 'chautha', '=चार', 'चौथा', 'நான்கு', 'நாலு', '=চার', 'চতুর্থ'],
   5: ['=5', '=five', '=fifth', '=paanch', '=पांच', 'पाँचवा', 'ஐந்து', '=পাঁচ', 'পঞ্চম'],
+  6: ['=6', '=six', '=sixth', '=chhe', 'chhatha', '=छह', 'छठा', 'ஆறு', '=ছয়', 'ষষ্ঠ'],
+  7: ['=7', '=seven', '=seventh', '=saat', 'saatva', '=सात', 'सातवाँ', 'ஏழு', '=সাত', 'সপ্তম'],
+  8: ['=8', '=eight', '=eighth', '=aath', 'aathva', '=आठ', 'आठवाँ', 'எட்டு', '=আট', 'অষ্টম'],
 };
 
 /** Language names in every script, for "explain in Tamil" or picking a language at onboarding. */

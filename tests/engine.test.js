@@ -5,8 +5,10 @@ import { parseIntent, parseListenCommand } from '../public/js/engine/intents.js'
 import { analyze, grade, readbackParts } from '../public/js/engine/grader.js';
 import { CHAPTERS, allGlossary, LANG_CODES } from '../public/js/engine/content.js';
 import { t, chipsFor, TEMPLATE_KEYS, templateLangs } from '../public/js/engine/i18n.js';
-import { buildCustomChapter } from '../public/js/engine/custom.js';
+import { buildCustomChapter, parseBookChapters, DEMO_BOOK } from '../public/js/engine/custom.js';
+import { extractPdfTextFromBytes } from '../public/js/engine/pdf-extract.js';
 import { normalize, tokenize, levenshtein } from '../public/js/engine/text.js';
+import { localizeNoteBullet, formatBulletsForNarration } from '../public/js/engine/note-localization.js';
 
 const byId = (id) => CHAPTERS.find((c) => c.id === id);
 const section = (id) => CHAPTERS.flatMap((c) => c.sections).find((s) => s.id === id);
@@ -77,6 +79,8 @@ const INTENTS = [
   ['recursion kholo', 'open', { chapterId: 'recursion' }],
   ['supply and demand chapter kholo', 'open', { chapterId: 'supply' }],
   ['section 2', 'goto', { index: 1 }],
+  ['section 6', 'goto', { index: 5 }],
+  ['section 8', 'goto', { index: 7 }],
   ['teesra section', 'goto', { index: 2 }],
   ['switch to Tamil', 'setLanguage', { lang: 'ta' }],
   ['বাংলা', 'setLanguage', { lang: 'bn' }],
@@ -129,7 +133,7 @@ test('during a Feynman Check, long speech is never mistaken for a command', () =
 // Every suggestion chip is real input: it must parse to the intended action.
 const CHIP_EXPECT = {
   library: ['open', 'open', 'open', 'notes', 'help'],
-  study: ['explain', 'read', 'define', 'next', 'test'],
+  study: ['explain', 'define', 'next', 'test'],
   result: ['tryAgain', 'explain', 'next', 'notes'],
   notes: ['readNotes', 'back', 'library'],
 };
@@ -275,4 +279,95 @@ test('pasted text becomes a gradeable chapter', () => {
   const good = grade(analyze(`Ek junction par jitna ${terms.join(' aur ')} aata hai utna hi jaata hai, kyunki charge jama nahi ho sakta`, ch.glossary), sec);
   assert.ok(good.score >= 7, `${good.score} for ${terms}`);
   assert.throws(() => buildCustomChapter('x', 'too short'), /few sentences/);
+});
+
+test('parseBookChapters splits multi-chapter books into separate chapters', () => {
+  const ch1Body = Array(30).fill('Thermodynamics studies heat energy transfer and work in physical systems.').join(' ');
+  const ch2Body = Array(30).fill('Recursion solves problems by breaking them into smaller self-similar subproblems.').join(' ');
+  const book = `Chapter 1: Heat\n${ch1Body}\n\nChapter 2: Recursion\n${ch2Body}`;
+  const parsed = parseBookChapters('My Book', book);
+  assert.equal(parsed.length, 2);
+  assert.equal(parsed[0].title, 'Chapter 1: Heat');
+  assert.equal(parsed[1].title, 'Chapter 2: Recursion');
+  const single = parseBookChapters('Single Topic', ch1Body);
+  assert.equal(single.length, 1);
+  assert.equal(single[0].title, 'Single Topic');
+});
+
+test('DEMO_BOOK splits into 2 chapters with multiple sections', () => {
+  const parsed = parseBookChapters(DEMO_BOOK.title, DEMO_BOOK.text);
+  assert.equal(parsed.length, 2);
+  const built = parsed.map((c, i) => buildCustomChapter(c.title, c.text, 1000 + i));
+  assert.ok(built[0].sections.length >= 2);
+  assert.ok(built[1].sections.length >= 2);
+});
+
+test('extractPdfTextFromBytes extracts text from uncompressed PDF streams', async () => {
+  const sample = '%PDF-1.4\n1 0 obj\n<< /Length 44 >>\nstream\nBT (Hello thermodynamics and entropy world) Tj ET\nendstream\nendobj\n%%EOF';
+  const bytes = new TextEncoder().encode(sample);
+  const out = await extractPdfTextFromBytes(bytes);
+  assert.ok(out.includes('Hello thermodynamics and entropy world'));
+});
+
+test('buildCustomChapter preserves structured sections, sub-sections, images, and videos', () => {
+  const ch = buildCustomChapter('Optics', [
+    {
+      title: 'Reflection',
+      text: 'Light bounces off smooth mirrors so that the angle of incidence equals the angle of reflection in a plane.',
+      subSections: [{ title: 'Plane Mirror', text: 'Images formed by a plane mirror are virtual, upright, and laterally inverted.' }],
+      images: [{ name: 'mirror.png', src: 'data:image/png;base64,AA==' }],
+      videos: [{ url: 'https://example.com/optics.mp4' }],
+    },
+  ], 5000);
+  assert.equal(ch.sections.length, 1);
+  assert.equal(ch.sections[0].title, 'Reflection');
+  assert.equal(ch.sections[0].subSections.length, 1);
+  assert.equal(ch.sections[0].images.length, 1);
+  assert.equal(ch.sections[0].videos.length, 1);
+  for (const code of LANG_CODES) {
+    assert.ok(ch.sections[0].explain[code], `missing custom explain for ${code}`);
+  }
+});
+
+test('every built-in revision note and exam tip translates into all five languages', () => {
+  for (const ch of CHAPTERS) {
+    for (const sec of ch.sections) {
+      for (const c of sec.concepts) {
+        for (const lang of LANG_CODES) {
+          const localized = localizeNoteBullet(c.note, lang);
+          assert.ok(localized && localized.length > 0, `${sec.id} concept note ${lang}`);
+          if (lang !== 'en') {
+            assert.notEqual(localized, c.note, `${sec.id} concept note should be translated for ${lang}`);
+          }
+          const withRevise = localizeNoteBullet(`Revise: ${c.note}`, lang);
+          if (lang !== 'en') {
+            assert.notEqual(withRevise, `Revise: ${c.note}`, `${sec.id} Revise prefix should translate for ${lang}`);
+          }
+        }
+      }
+      if (sec.examTip) {
+        for (const lang of LANG_CODES) {
+          const localizedTip = localizeNoteBullet(sec.examTip, lang);
+          assert.ok(localizedTip && localizedTip.length > 0, `${sec.id} examTip ${lang}`);
+          if (lang !== 'en') {
+            assert.notEqual(localizedTip, sec.examTip, `${sec.id} examTip should be translated for ${lang}`);
+          }
+        }
+      }
+    }
+  }
+});
+
+test('formatBulletsForNarration handles custom bullets and preserves English when lang is en', () => {
+  const bullets = [
+    'First Law: energy can neither be created nor destroyed; it only changes form (conservation of energy).',
+    'Revise: Closed system: exchanges energy but not matter. Isolated system: exchanges neither, so its total energy stays constant.',
+    'Custom sentence from uploaded PDF.',
+  ];
+  assert.equal(formatBulletsForNarration(bullets, 'en'), bullets.join(' '));
+  const hi = formatBulletsForNarration(bullets, 'hi');
+  assert.ok(hi.includes('पहला नियम:'));
+  assert.ok(hi.includes('दोहराएँ:'));
+  assert.ok(hi.includes('Custom sentence from uploaded PDF.'));
+  assert.equal(localizeNoteBullet('Key term: allowance.', 'hi'), 'मुख्य शब्द: allowance.');
 });

@@ -12,6 +12,58 @@ used use one two three four five first second third many much well like make mak
 
 const MAX_WORDS_PER_SECTION = 120;
 const MAX_SECTIONS = 8;
+const MAX_BOOK_CHAPTERS = 12;
+
+const CHAPTER_HEADING_RE = /^(?:chapter|unit|module|part|lesson)\s+(?:\d+|[ivxlcdm]+)\b(?:[:.\-\s]+(.+))?$/i;
+const NUMBERED_HEADING_RE = /^(\d{1,2})\.\s+([A-Z][A-Za-z0-9\s,'’:-]{3,65})$/;
+
+export const DEMO_BOOK = {
+  title: 'Electric Circuits Fundamentals',
+  text: [
+    'Chapter 1: Ohm’s Law and Resistance',
+    'Electric current is the flow of electric charge through a conductor, measured in amperes. Voltage is the electrical potential difference between two points that pushes charge around a closed circuit. Resistance is the opposition a material offers to the flow of current, measured in ohms.',
+    'Ohm’s law states that the current flowing through a metallic conductor is directly proportional to the voltage across it, provided temperature remains constant. Mathematically, voltage equals current multiplied by resistance. Doubling the voltage across a fixed resistor doubles the current, while doubling the resistance cuts the current in half.',
+    'In a series circuit, components are connected end-to-end along a single path, so the same current flows through every resistor and the total resistance equals the sum of individual resistances. In a parallel circuit, components share the same two nodes, so each branch receives the full supply voltage and the total resistance is smaller than the smallest branch resistor.',
+    '',
+    'Chapter 2: Kirchhoff’s Circuit Laws',
+    'Kirchhoff’s current law states that the total electric current entering any junction in a circuit equals the total current leaving that junction. This rule follows directly from conservation of electric charge, because charge cannot accumulate or disappear at a wire node.',
+    'Kirchhoff’s voltage law states that the algebraic sum of all voltage rises and voltage drops around any closed loop in a circuit equals zero. This follows from conservation of energy, because a charge returning to its starting point around a loop must have zero net change in potential energy.',
+    'Engineers combine Kirchhoff’s current law and voltage law to solve complex circuits that have multiple batteries and intersecting loops where simple series-parallel reduction is not enough. To apply the voltage law cleanly, pick a loop direction and sum every battery rise and resistor drop in order.',
+    'In practical power supplies and circuit boards, these two conservation laws let engineers calculate branch currents, detect short circuits, and verify that every component operates within safe voltage and current ratings.',
+  ].join('\n\n'),
+};
+
+export function parseBookChapters(fallbackTitle, text) {
+  const lines = String(text || '').replace(/\r\n?/g, '\n').split('\n');
+  const groups = [];
+  let currentTitle = '';
+  let buf = [];
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i].trim();
+    const prevBlank = i === 0 || !lines[i - 1].trim();
+    const isChapter = line.length <= 90 && CHAPTER_HEADING_RE.test(line);
+    const isNumbered = prevBlank && line.length <= 75 && NUMBERED_HEADING_RE.test(line);
+    if (isChapter || isNumbered) {
+      if (buf.join(' ').trim()) {
+        groups.push({ title: currentTitle || fallbackTitle, text: buf.join('\n').trim() });
+      }
+      currentTitle = line;
+      buf = [];
+    } else {
+      buf.push(lines[i]);
+    }
+  }
+  if (buf.join(' ').trim()) {
+    groups.push({ title: currentTitle || fallbackTitle, text: buf.join('\n').trim() });
+  }
+
+  const valid = groups.filter((g) => tokenize(g.text).length >= 25).slice(0, MAX_BOOK_CHAPTERS);
+  if (valid.length <= 1) {
+    return [{ title: fallbackTitle, text: String(text || '').trim() }];
+  }
+  return valid;
+}
 
 export function splitSentences(text) {
   const clean = String(text).replace(/\s+/g, ' ').trim();
@@ -61,15 +113,50 @@ const hintFor = (term) => ({
 
 const sameInAll = (text) => ({ en: text, hinglish: text, hi: text, ta: text, bn: text });
 
-export function buildCustomChapter(title, text, now = Date.now()) {
-  const sectionsText = splitSections(text);
-  if (!sectionsText.length || tokenize(text).length < 25) {
+function buildCustomExplain(title, terms, summary) {
+  const list = terms.length ? terms.join(', ') : title;
+  return {
+    en: `${title}. Key ideas: ${list}. ${summary}`,
+    hinglish: `${title} ka simple summary: ismein main points hain — ${list}. ${summary}`,
+    hi: `${title} को आसान भाषा में समझें: इसके मुख्य शब्द हैं — ${list}। ${summary}`,
+    ta: `${title} சுருக்கம்: முக்கிய சொற்கள் — ${list}. ${summary}`,
+    bn: `${title}-এর সহজ সারাংশ: মূল শব্দগুলো হলো — ${list}। ${summary}`,
+  };
+}
+
+export function buildCustomChapter(title, textOrSections, now = Date.now()) {
+  const isStructured = Array.isArray(textOrSections);
+  const sectionsInput = isStructured
+    ? textOrSections
+        .map((s) => {
+          const subs = Array.isArray(s.subSections) ? s.subSections.filter((sub) => (sub.title || sub.text || '').trim()) : [];
+          const combinedText = [s.text || '', ...subs.map((sub) => [sub.title, sub.text].filter(Boolean).join('. '))].filter(Boolean).join('\n\n').trim();
+          return {
+            title: String(s.title || '').trim(),
+            text: combinedText,
+            subSections: subs,
+            images: Array.isArray(s.images) ? s.images : [],
+            videos: Array.isArray(s.videos) ? s.videos : [],
+          };
+        })
+        .filter((s) => tokenize(s.text).length >= 10)
+    : splitSections(textOrSections).map((body, i, arr) => ({
+        title: arr.length > 1 ? `${String(title || '').trim().slice(0, 80) || 'My text'}, part ${i + 1}` : (String(title || '').trim().slice(0, 80) || 'My text'),
+        text: body,
+        subSections: [],
+        images: [],
+        videos: [],
+      }));
+
+  const totalWords = sectionsInput.reduce((sum, s) => sum + tokenize(s.text).length, 0);
+  if (!sectionsInput.length || totalWords < 25) {
     throw new Error('Paste at least a few sentences (about 25 words or more).');
   }
   const id = `custom-${now.toString(36)}`;
   const cleanTitle = String(title || '').trim().slice(0, 80) || 'My text';
   const glossary = new Map();
-  const sections = sectionsText.map((body, i) => {
+  const sections = sectionsInput.map((item, i) => {
+    const body = item.text;
     const sentences = splitSentences(body);
     const terms = keyTerms(body);
     const used = new Set();
@@ -81,12 +168,18 @@ export function buildCustomChapter(title, text, now = Date.now()) {
       return s;
     };
     for (const term of terms) if (!glossary.has(term)) glossary.set(term, sentences.find((s) => s.toLowerCase().includes(term)) || sentences[0]);
+    const secTitle = item.title || (sectionsInput.length > 1 ? `${cleanTitle}, part ${i + 1}` : cleanTitle);
+    const summary = sentences.slice(0, 2).join(' ');
     return {
       id: `${id}-${i + 1}`,
-      title: sectionsText.length > 1 ? `${cleanTitle}, part ${i + 1}` : cleanTitle,
+      title: secTitle,
       text: body,
+      subSections: item.subSections,
+      images: item.images,
+      videos: item.videos,
       custom: true,
       askTerm: terms[0] || '',
+      explain: buildCustomExplain(secTitle, terms, summary),
       concepts: terms.map((term) => ({
         label: term,
         groups: [[term]],
