@@ -1,10 +1,15 @@
 // BolkeSeekho server: serves the app and, if a key is configured, proxies AI tasks.
 // Zero-config: `node server/index.js` (or `docker compose up`) works with no secrets.
 import http from 'node:http';
-import { readFile, stat } from 'node:fs/promises';
+import { readFile, writeFile, unlink, stat } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { aiStatus, runTask, validateTask, InputError } from './ai.js';
+
+const execFileAsync = promisify(execFile);
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const PUBLIC_DIR = path.resolve(here, '..', 'public');
@@ -138,6 +143,103 @@ async function handleAi(req, res) {
   return sendJson(res, 200, { ok: true, task, model: result.model, data: result.data });
 }
 
+function readBuffer(req, limit = 12 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > limit) {
+        reject(Object.assign(new Error('File too large'), { status: 413 }));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+const MAC_TTS_VOICES = {
+  hi: 'Lekha',
+  hinglish: 'Lekha',
+  ta: 'Vani',
+  bn: 'Piya',
+  en: 'Rishi',
+};
+
+async function handleExtractPdf(req, res) {
+  if (process.platform !== 'darwin') {
+    return sendJson(res, 501, { ok: false, error: 'unsupported_platform' });
+  }
+  let buf;
+  try {
+    buf = await readBuffer(req, 12 * 1024 * 1024);
+  } catch (err) {
+    return sendJson(res, err.status || 400, { ok: false, error: 'bad_request', message: err.message });
+  }
+  if (!buf.length) return sendJson(res, 400, { ok: false, error: 'empty_file' });
+  const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const tmpPdf = path.join(os.tmpdir(), `bs-${id}.pdf`);
+  const swiftScript = [
+    'import Foundation',
+    'import PDFKit',
+    'let url = URL(fileURLWithPath: CommandLine.arguments[1])',
+    'guard let doc = PDFDocument(url: url) else { exit(1) }',
+    'let maxPages = min(doc.pageCount, 120)',
+    'var out: [String] = []',
+    'for i in 0..<maxPages { if let s = doc.page(at: i)?.string { out.append(s) } }',
+    'print(out.joined(separator: "\\n\\n"))',
+  ].join('\n');
+  try {
+    await writeFile(tmpPdf, buf);
+    const { stdout } = await execFileAsync('swift', ['-e', swiftScript, tmpPdf], {
+      maxBuffer: 16 * 1024 * 1024,
+      timeout: 25_000,
+    });
+    const text = String(stdout || '').trim();
+    if (!text) return sendJson(res, 422, { ok: false, error: 'no_text_extracted' });
+    return sendJson(res, 200, { ok: true, text: text.slice(0, 60000) });
+  } catch {
+    return sendJson(res, 500, { ok: false, error: 'pdf_extract_failed' });
+  } finally {
+    await unlink(tmpPdf).catch(() => {});
+  }
+}
+
+async function handleTts(req, res) {
+  if (process.platform !== 'darwin') {
+    return sendJson(res, 501, { ok: false, error: 'unsupported_platform' });
+  }
+  let body;
+  try {
+    body = await readJson(req, 16 * 1024);
+  } catch (err) {
+    return sendJson(res, err.status || 400, { ok: false, error: 'bad_request', message: err.message });
+  }
+  const text = String(body.text || '').trim().slice(0, 1200);
+  if (!text) return sendJson(res, 400, { ok: false, error: 'empty_text' });
+  const voice = MAC_TTS_VOICES[body.lang] || 'Rishi';
+  const rateNum = Number(body.rate) || 1;
+  const wpm = Math.max(110, Math.min(240, Math.round(175 * rateNum)));
+  const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const tmpAiff = path.join(os.tmpdir(), `bs-${id}.aiff`);
+  const tmpM4a = path.join(os.tmpdir(), `bs-${id}.m4a`);
+  try {
+    await execFileAsync('say', ['-v', voice, '-r', String(wpm), '-o', tmpAiff, text], { timeout: 15_000 });
+    await execFileAsync('afconvert', ['-f', 'm4af', '-d', 'aac', tmpAiff, tmpM4a], { timeout: 15_000 });
+    const audio = await readFile(tmpM4a);
+    res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': 'audio/mp4', 'Content-Length': audio.length, 'Cache-Control': 'no-store' });
+    return res.end(audio);
+  } catch {
+    return sendJson(res, 500, { ok: false, error: 'tts_failed' });
+  } finally {
+    await unlink(tmpAiff).catch(() => {});
+    await unlink(tmpM4a).catch(() => {});
+  }
+}
+
 export function createServer() {
   return http.createServer(async (req, res) => {
     const started = Date.now();
@@ -153,6 +255,18 @@ export function createServer() {
       if (pathname === '/api/ai') {
         if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
         await handleAi(req, res);
+        console.log(`${req.method} ${pathname} ${res.statusCode} ${Date.now() - started}ms`);
+        return undefined;
+      }
+      if (pathname === '/api/extract-pdf') {
+        if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
+        await handleExtractPdf(req, res);
+        console.log(`${req.method} ${pathname} ${res.statusCode} ${Date.now() - started}ms`);
+        return undefined;
+      }
+      if (pathname === '/api/tts') {
+        if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
+        await handleTts(req, res);
         console.log(`${req.method} ${pathname} ${res.statusCode} ${Date.now() - started}ms`);
         return undefined;
       }

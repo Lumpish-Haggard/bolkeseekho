@@ -5,3 +5,5 @@ node_modules/
 *.log
 .DS_Store
 Thumbs.db
+docs/ENGINEERING_STANDARDS.md
+ENGINEERING_STANDARDS.md
